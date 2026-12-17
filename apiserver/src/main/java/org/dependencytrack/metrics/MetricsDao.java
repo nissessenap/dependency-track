@@ -82,13 +82,17 @@ public interface MetricsDao extends SqlObject {
      */
     default List<PortfolioMetrics> getPortfolioMetricsForDays(int days) {
         return getHandle().inTransaction(trx -> {
-            trx.createUpdate("SET LOCAL jit = OFF")
-                    // The handle may carry bindings from ApiRequestStatementCustomizer
-                    // that this statement doesn't consume.
-                    .configure(SqlStatements.class, cfg -> cfg.setUnusedBindingAllowed(true))
-                    .execute();
+            disableJitForTransaction();
             return selectPortfolioMetricsForDays(days);
         });
+    }
+
+    private void disableJitForTransaction() {
+        getHandle().createUpdate("SET LOCAL jit = OFF")
+                // The handle may carry bindings from ApiRequestStatementCustomizer
+                // that this statement doesn't consume.
+                .configure(SqlStatements.class, cfg -> cfg.setUnusedBindingAllowed(true))
+                .execute();
     }
 
     @SqlQuery("""
@@ -204,11 +208,19 @@ public interface MetricsDao extends SqlObject {
             """)
     List<PortfolioMetrics> selectPortfolioMetricsForDays(@Bind int days);
 
+    /// JIT is disabled for the refresh: compiling the view's query takes longer than running it.
+    default void refreshGlobalPortfolioMetrics() {
+        getHandle().useTransaction(trx -> {
+            disableJitForTransaction();
+            refreshGlobalPortfolioMetricsView();
+        });
+    }
+
     @SqlUpdate("""
             REFRESH MATERIALIZED VIEW CONCURRENTLY "PORTFOLIOMETRICS_GLOBAL"
             """)
     @QueryTimeOut(0) // Exempt from global query timeout b/c refreshes may legitimately run longer.
-    void refreshGlobalPortfolioMetrics();
+    void refreshGlobalPortfolioMetricsView();
 
     default void refreshVulnerabilityMetrics() {
         if (!getHandle().isInTransaction()) {
