@@ -74,8 +74,23 @@ public interface MetricsDao extends SqlObject {
      * than <code>date</code>s, because the query planner tends to overestimate
      * rows with the latter approach.
      *
+     * <p>
+     * JIT is disabled for the query: its cost estimate exceeds {@code jit_above_cost}
+     * even for small portfolios, and compilation then dominates the execution time.
+     *
      * @see <a href="https://stackoverflow.com/a/66279403">generate_series quirk</a>
      */
+    default List<PortfolioMetrics> getPortfolioMetricsForDays(int days) {
+        return getHandle().inTransaction(trx -> {
+            trx.createUpdate("SET LOCAL jit = OFF")
+                    // The handle may carry bindings from ApiRequestStatementCustomizer
+                    // that this statement doesn't consume.
+                    .configure(SqlStatements.class, cfg -> cfg.setUnusedBindingAllowed(true))
+                    .execute();
+            return selectPortfolioMetricsForDays(days);
+        });
+    }
+
     @SqlQuery("""
             <#if apiProjectAclCondition?c_lower_case == 'true'>
             SELECT *
@@ -112,7 +127,8 @@ public interface MetricsDao extends SqlObject {
                ) AS latest_metrics ON TRUE
             ),
             daily_metrics AS(
-              SELECT COUNT(DISTINCT "PROJECT_ID") AS projects
+              -- DISTINCT ON above already yields at most one row per project and day.
+              SELECT COUNT("PROJECT_ID") AS projects
                    , SUM("COMPONENTS") AS components
                    , SUM("CRITICAL") AS critical
                    , metrics_date
@@ -186,7 +202,7 @@ public interface MetricsDao extends SqlObject {
              ORDER BY date_range.metrics_date;
             </#if>
             """)
-    List<PortfolioMetrics> getPortfolioMetricsForDays(@Bind int days);
+    List<PortfolioMetrics> selectPortfolioMetricsForDays(@Bind int days);
 
     @SqlUpdate("""
             REFRESH MATERIALIZED VIEW CONCURRENTLY "PORTFOLIOMETRICS_GLOBAL"
