@@ -36,8 +36,6 @@ public record ProjectFilter(
         @Nullable List<String> teamsAny,
         @Nullable Boolean isLatest) {
 
-    public static final ProjectFilter NONE = new ProjectFilter(null, null, null);
-
     /// Appends conditions on the `"PROJECT"` table, and the parameters they bind.
     public void appendTo(List<String> whereConditions, Map<String, Object> queryParams) {
         if (tagsAll != null) {

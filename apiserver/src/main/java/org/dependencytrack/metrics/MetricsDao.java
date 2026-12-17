@@ -66,7 +66,7 @@ public interface MetricsDao extends SqlObject {
     Pattern VALID_TABLE_IDENTIFIER_PATTERN = Pattern.compile("^\"[A-Z][A-Z0-9_]+\"$");
 
     default List<PortfolioMetrics> getPortfolioMetricsForDays(int days) {
-        return getPortfolioMetricsForDays(days, ProjectFilter.NONE);
+        return getPortfolioMetricsForDays(days, new ProjectFilter(null, null, null));
     }
 
     /**
@@ -86,6 +86,7 @@ public interface MetricsDao extends SqlObject {
      * rows with the latter approach.
      *
      * @see <a href="https://stackoverflow.com/a/66279403">generate_series quirk</a>
+     * @since 5.3.0
      */
     default List<PortfolioMetrics> getPortfolioMetricsForDays(int days, ProjectFilter filter) {
         final var filterConditions = new ArrayList<String>();
@@ -94,6 +95,7 @@ public interface MetricsDao extends SqlObject {
         return getPortfolioMetricsForDays(days, filterConditions, filterParams);
     }
 
+    /// @since 5.3.0
     @SqlQuery("""
             <#if apiProjectAclCondition?c_lower_case == 'true' && !filterConditions?has_content>
             SELECT *

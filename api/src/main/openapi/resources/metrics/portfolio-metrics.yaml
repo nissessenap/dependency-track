@@ -25,6 +25,10 @@ get:
     Days without metrics are included with all counts set to zero.
     The number of days is capped at the configured metrics retention period.
 
+    Without filters, results for callers bypassing portfolio access control
+    are read from a periodically refreshed view, and may trail by up to one
+    refresh interval. Shortly after midnight (UTC), they may end with yesterday.
+
     Only active, non-collection projects are considered.
     When portfolio access control is enabled, only projects accessible
     to the caller are considered.
@@ -57,7 +61,8 @@ get:
     - name: teams_any
       in: query
       description: |-
-        Filter by team names (exact match, case-insensitive).
+        Filter by names of teams assigned to the project for access control
+        (exact match, case-insensitive), same as `GET /projects`.
         When multiple values are provided, projects matching **any** of the teams are considered.
       schema:
         type: array

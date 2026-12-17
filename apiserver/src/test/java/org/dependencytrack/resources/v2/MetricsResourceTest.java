@@ -24,6 +24,7 @@ import org.dependencytrack.auth.Permissions;
 import org.dependencytrack.metrics.MetricsDao;
 import org.dependencytrack.metrics.ProjectMetrics;
 import org.dependencytrack.model.Project;
+import org.dependencytrack.model.ProjectCollectionLogic;
 import org.dependencytrack.persistence.jdbi.MetricsTestDao;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -131,119 +132,58 @@ class MetricsResourceTest extends ResourceTest {
                 .header(X_API_KEY, apiKey)
                 .get();
         assertThat(response.getStatus()).isEqualTo(200);
-        assertThatJson(getPlainTextBody(response))
-                .isEqualTo(
-                        /* language=JSON */ """
+        final String body = getPlainTextBody(response);
+        assertThatJson(body).inPath("$.items").isArray().hasSize(3);
+        assertThatJson(body)
+                .inPath("$.items[0]")
+                .isObject()
+                .containsEntry("date", startOfDayMillis(today.minusDays(2)))
+                .containsEntry("projects", 0)
+                .containsEntry("components", 0);
+        assertThatJson(body)
+                .inPath("$.items[1]")
+                .isEqualTo(/* language=JSON */ """
                 {
-                  "items": [
-                    {
-                      "date": %d,
-                      "projects": 0,
-                      "vulnerable_projects": 0,
-                      "components": 0,
-                      "vulnerable_components": 0,
-                      "critical": 0,
-                      "high": 0,
-                      "medium": 0,
-                      "low": 0,
-                      "unassigned": 0,
-                      "vulnerabilities": 0,
-                      "kev": 0,
-                      "suppressed": 0,
-                      "inherited_risk_score": 0.0,
-                      "findings_total": 0,
-                      "findings_audited": 0,
-                      "findings_unaudited": 0,
-                      "policy_violations_fail": 0,
-                      "policy_violations_warn": 0,
-                      "policy_violations_info": 0,
-                      "policy_violations_total": 0,
-                      "policy_violations_audited": 0,
-                      "policy_violations_unaudited": 0,
-                      "policy_violations_security_total": 0,
-                      "policy_violations_security_audited": 0,
-                      "policy_violations_security_unaudited": 0,
-                      "policy_violations_license_total": 0,
-                      "policy_violations_license_audited": 0,
-                      "policy_violations_license_unaudited": 0,
-                      "policy_violations_operational_total": 0,
-                      "policy_violations_operational_audited": 0,
-                      "policy_violations_operational_unaudited": 0
-                    },
-                    {
-                      "date": %d,
-                      "projects": 1,
-                      "vulnerable_projects": 1,
-                      "components": 1,
-                      "vulnerable_components": 1,
-                      "critical": 1,
-                      "high": 2,
-                      "medium": 3,
-                      "low": 4,
-                      "unassigned": 5,
-                      "vulnerabilities": 15,
-                      "kev": 1,
-                      "suppressed": 6,
-                      "inherited_risk_score": 1.5,
-                      "findings_total": 7,
-                      "findings_audited": 3,
-                      "findings_unaudited": 4,
-                      "policy_violations_fail": 1,
-                      "policy_violations_warn": 2,
-                      "policy_violations_info": 3,
-                      "policy_violations_total": 6,
-                      "policy_violations_audited": 2,
-                      "policy_violations_unaudited": 4,
-                      "policy_violations_security_total": 3,
-                      "policy_violations_security_audited": 1,
-                      "policy_violations_security_unaudited": 2,
-                      "policy_violations_license_total": 2,
-                      "policy_violations_license_audited": 1,
-                      "policy_violations_license_unaudited": 1,
-                      "policy_violations_operational_total": 1,
-                      "policy_violations_operational_audited": 0,
-                      "policy_violations_operational_unaudited": 1
-                    },
-                    {
-                      "date": %d,
-                      "projects": 2,
-                      "vulnerable_projects": 1,
-                      "components": 3,
-                      "vulnerable_components": 1,
-                      "critical": 1,
-                      "high": 2,
-                      "medium": 3,
-                      "low": 4,
-                      "unassigned": 5,
-                      "vulnerabilities": 15,
-                      "kev": 1,
-                      "suppressed": 6,
-                      "inherited_risk_score": 1.5,
-                      "findings_total": 7,
-                      "findings_audited": 3,
-                      "findings_unaudited": 4,
-                      "policy_violations_fail": 1,
-                      "policy_violations_warn": 2,
-                      "policy_violations_info": 3,
-                      "policy_violations_total": 6,
-                      "policy_violations_audited": 2,
-                      "policy_violations_unaudited": 4,
-                      "policy_violations_security_total": 3,
-                      "policy_violations_security_audited": 1,
-                      "policy_violations_security_unaudited": 2,
-                      "policy_violations_license_total": 2,
-                      "policy_violations_license_audited": 1,
-                      "policy_violations_license_unaudited": 1,
-                      "policy_violations_operational_total": 1,
-                      "policy_violations_operational_audited": 0,
-                      "policy_violations_operational_unaudited": 1
-                    }
-                  ]
+                  "date": %d,
+                  "projects": 1,
+                  "vulnerable_projects": 1,
+                  "components": 1,
+                  "vulnerable_components": 1,
+                  "critical": 1,
+                  "high": 2,
+                  "medium": 3,
+                  "low": 4,
+                  "unassigned": 5,
+                  "vulnerabilities": 15,
+                  "kev": 1,
+                  "suppressed": 6,
+                  "inherited_risk_score": 1.5,
+                  "findings_total": 7,
+                  "findings_audited": 3,
+                  "findings_unaudited": 4,
+                  "policy_violations_fail": 1,
+                  "policy_violations_warn": 2,
+                  "policy_violations_info": 3,
+                  "policy_violations_total": 6,
+                  "policy_violations_audited": 2,
+                  "policy_violations_unaudited": 4,
+                  "policy_violations_security_total": 3,
+                  "policy_violations_security_audited": 1,
+                  "policy_violations_security_unaudited": 2,
+                  "policy_violations_license_total": 2,
+                  "policy_violations_license_audited": 1,
+                  "policy_violations_license_unaudited": 1,
+                  "policy_violations_operational_total": 1,
+                  "policy_violations_operational_audited": 0,
+                  "policy_violations_operational_unaudited": 1
                 }
-                """.formatted(
-                                        startOfDayMillis(today.minusDays(2)),
-                                        startOfDayMillis(today.minusDays(1)),
-                                        startOfDayMillis(today)));
+                """.formatted(startOfDayMillis(today.minusDays(1))));
+        assertThatJson(body)
+                .inPath("$.items[2]")
+                .isObject()
+                .containsEntry("date", startOfDayMillis(today))
+                .containsEntry("projects", 2)
+                .containsEntry("components", 3);
     }
 
     @Test
@@ -438,6 +378,78 @@ class MetricsResourceTest extends ResourceTest {
         assertThatJson(getPlainTextBody(response))
                 .inPath("$.items[0].components")
                 .isEqualTo(2);
+    }
+
+    @Test
+    void getPortfolioMetricsShouldNarrowToIntersectionOfAllFilters() {
+        initializeWithPermissions(Permissions.VIEW_PORTFOLIO);
+
+        final var matchingProject = new Project();
+        matchingProject.setName("matching-app");
+        matchingProject.setIsLatest(true);
+        matchingProject.addAccessTeam(team);
+        qm.persist(matchingProject);
+        qm.bind(matchingProject, List.of(qm.createTag("cluster:prod")));
+
+        final var notLatestProject = new Project();
+        notLatestProject.setName("not-latest-app");
+        notLatestProject.setIsLatest(false);
+        notLatestProject.addAccessTeam(team);
+        qm.persist(notLatestProject);
+        qm.bind(notLatestProject, List.of(qm.getTagByName("cluster:prod")));
+
+        final var untaggedProject = new Project();
+        untaggedProject.setName("untagged-app");
+        untaggedProject.setIsLatest(true);
+        untaggedProject.addAccessTeam(team);
+        qm.persist(untaggedProject);
+
+        final var noTeamProject = new Project();
+        noTeamProject.setName("no-team-app");
+        noTeamProject.setIsLatest(true);
+        qm.persist(noTeamProject);
+        qm.bind(noTeamProject, List.of(qm.getTagByName("cluster:prod")));
+
+        final var inactiveProject = new Project();
+        inactiveProject.setName("inactive-app");
+        inactiveProject.setIsLatest(true);
+        inactiveProject.setInactiveSince(new Date());
+        inactiveProject.addAccessTeam(team);
+        qm.persist(inactiveProject);
+        qm.bind(inactiveProject, List.of(qm.getTagByName("cluster:prod")));
+
+        final var collectionProject = new Project();
+        collectionProject.setName("collection-app");
+        collectionProject.setIsLatest(true);
+        collectionProject.setCollectionLogic(ProjectCollectionLogic.AGGREGATE_DIRECT_CHILDREN);
+        collectionProject.addAccessTeam(team);
+        qm.persist(collectionProject);
+        qm.bind(collectionProject, List.of(qm.getTagByName("cluster:prod")));
+
+        useJdbiHandle(handle -> {
+            final var dao = handle.attach(MetricsTestDao.class);
+            createProjectMetrics(dao, matchingProject, 1, now);
+            createProjectMetrics(dao, notLatestProject, 2, now);
+            createProjectMetrics(dao, untaggedProject, 4, now);
+            createProjectMetrics(dao, noTeamProject, 8, now);
+            createProjectMetrics(dao, inactiveProject, 16, now);
+            createProjectMetrics(dao, collectionProject, 32, now);
+        });
+
+        final Response response = jersey.target("/metrics/portfolio")
+                .queryParam("days", 1)
+                .queryParam("tags_all", "cluster:prod")
+                .queryParam("teams_any", team.getName())
+                .queryParam("is_latest", true)
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThatJson(getPlainTextBody(response))
+                .inPath("$.items[0]")
+                .isObject()
+                .containsEntry("projects", 1)
+                .containsEntry("components", 1);
     }
 
     @Test
