@@ -36,6 +36,7 @@ import org.dependencytrack.persistence.jdbi.command.CloneProjectCommand;
 import org.dependencytrack.persistence.jdbi.query.ListAllProjectsQuery;
 import org.dependencytrack.persistence.jdbi.query.ListProjectsConciseQuery;
 import org.dependencytrack.persistence.jdbi.query.ListProjectsQuery;
+import org.dependencytrack.persistence.jdbi.query.ProjectFilter;
 import org.jdbi.v3.core.mapper.reflect.ColumnName;
 import org.jdbi.v3.core.statement.Query;
 import org.jdbi.v3.core.statement.UnableToExecuteStatementException;
@@ -57,7 +58,6 @@ import java.util.Collection;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
@@ -763,37 +763,7 @@ public interface ProjectDao extends SqlObject, PaginationSupport {
                     "LOWER(\"PROJECT\".\"VERSION\") LIKE ('%' || LOWER(:versionContains) || '%') ESCAPE '!'");
             queryParams.put("versionContains", escapeLikePattern(query.versionContains()));
         }
-        if (query.tags() != null && !query.tags().isEmpty()) {
-            for (int i = 0; i < query.tags().size(); i++) {
-                final String paramName = "tagFilter" + i;
-                whereConditions.add("""
-                        EXISTS (
-                          SELECT 1
-                            FROM "PROJECTS_TAGS"
-                           INNER JOIN "TAG"
-                              ON "TAG"."ID" = "PROJECTS_TAGS"."TAG_ID"
-                           WHERE "PROJECTS_TAGS"."PROJECT_ID" = "PROJECT"."ID"
-                             AND LOWER("TAG"."NAME") = LOWER(:%s)
-                        )""".formatted(paramName));
-                queryParams.put(paramName, query.tags().get(i));
-            }
-        }
-        if (query.teams() != null && !query.teams().isEmpty()) {
-            whereConditions.add("""
-                    EXISTS (
-                      SELECT 1
-                        FROM "PROJECT_ACCESS_TEAMS"
-                       INNER JOIN "TEAM"
-                          ON "TEAM"."ID" = "PROJECT_ACCESS_TEAMS"."TEAM_ID"
-                       WHERE "PROJECT_ACCESS_TEAMS"."PROJECT_ID" = "PROJECT"."ID"
-                         AND LOWER("TEAM"."NAME") = ANY(:teams)
-                    )""");
-            queryParams.put(
-                    "teams",
-                    query.teams().stream()
-                            .map(name -> name.toLowerCase(Locale.ROOT))
-                            .toArray(String[]::new));
-        }
+        new ProjectFilter(query.tags(), query.teams(), query.isLatest()).appendTo(whereConditions, queryParams);
         if (query.parentUuid() != null) {
             whereConditions.add("""
                     EXISTS (
@@ -825,9 +795,6 @@ public interface ProjectDao extends SqlObject, PaginationSupport {
                     query.isActive()
                             ? "\"PROJECT\".\"INACTIVE_SINCE\" IS NULL"
                             : "\"PROJECT\".\"INACTIVE_SINCE\" IS NOT NULL");
-        }
-        if (query.isLatest() != null) {
-            whereConditions.add(query.isLatest() ? "\"PROJECT\".\"IS_LATEST\"" : "NOT \"PROJECT\".\"IS_LATEST\"");
         }
         if (query.lastBomImportSince() != null || query.lastBomImportBefore() != null) {
             whereConditions.add("\"PROJECT\".\"LAST_BOM_IMPORTED\" IS NOT NULL");

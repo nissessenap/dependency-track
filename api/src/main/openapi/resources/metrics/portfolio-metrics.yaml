@@ -1,0 +1,97 @@
+# This file is part of Dependency-Track.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) OWASP Foundation. All Rights Reserved.
+get:
+  operationId: getPortfolioMetrics
+  summary: Get historical portfolio metrics
+  description: |-
+    Retrieves daily metrics aggregated over all projects in the portfolio,
+    optionally narrowed to the projects matching the provided filter criteria.
+
+    Returns one item per day, sorted by `date` ascending, ending with today (UTC).
+    Days without metrics are included with all counts set to zero.
+    The number of days is capped at the configured metrics retention period.
+
+    Without filters, results for callers bypassing portfolio access control
+    are read from a periodically refreshed view, and may trail by up to one
+    refresh interval. Shortly after midnight (UTC), they may end with yesterday.
+
+    Only active, non-collection projects are considered.
+    When portfolio access control is enabled, only projects accessible
+    to the caller are considered.
+
+    Requires permission `VIEW_PORTFOLIO`.
+  tags:
+    - Metrics
+  parameters:
+    - name: days
+      in: query
+      description: Number of days to retrieve metrics for, including today.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+        default: 30
+    - name: tags_all
+      in: query
+      description: |-
+        Filter by tag names (exact match, case-insensitive).
+        When multiple values are provided, only projects matching **all** tags are considered.
+      schema:
+        type: array
+        maxItems: 100
+        items:
+          type: string
+          maxLength: 255
+      style: form
+      explode: true
+    - name: teams_any
+      in: query
+      description: |-
+        Filter by names of teams assigned to the project for access control
+        (exact match, case-insensitive), same as `GET /projects`.
+        When multiple values are provided, projects matching **any** of the teams are considered.
+      schema:
+        type: array
+        maxItems: 100
+        items:
+          type: string
+          maxLength: 255
+      style: form
+      explode: true
+    - name: is_latest
+      in: query
+      description: |-
+        When `true`, consider only latest-version projects.
+        When `false`, consider only non-latest projects.
+        Omit to consider projects regardless of the flag.
+      schema:
+        type: boolean
+  responses:
+    "200":
+      description: Daily portfolio metrics
+      content:
+        application/json:
+          schema:
+            $ref: "./schemas/get-portfolio-metrics-response.yaml"
+    "400":
+      $ref: "../../shared/responses/invalid-request-error.yaml"
+    "401":
+      $ref: "../../shared/responses/generic-unauthorized-error.yaml"
+    "403":
+      $ref: "../../shared/responses/generic-forbidden-error.yaml"
+    default:
+      $ref: "../../shared/responses/generic-error.yaml"
