@@ -20,10 +20,13 @@ package org.dependencytrack.metrics;
 
 import com.google.errorprone.annotations.CompileTimeConstant;
 import org.dependencytrack.model.Project;
+import org.dependencytrack.persistence.jdbi.query.ProjectFilter;
 import org.jdbi.v3.core.statement.SqlStatements;
 import org.jdbi.v3.sqlobject.SqlObject;
 import org.jdbi.v3.sqlobject.config.RegisterBeanMapper;
 import org.jdbi.v3.sqlobject.customizer.Bind;
+import org.jdbi.v3.sqlobject.customizer.BindMap;
+import org.jdbi.v3.sqlobject.customizer.Define;
 import org.jdbi.v3.sqlobject.customizer.QueryTimeOut;
 import org.jdbi.v3.sqlobject.statement.SqlCall;
 import org.jdbi.v3.sqlobject.statement.SqlQuery;
@@ -32,8 +35,11 @@ import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
@@ -59,11 +65,16 @@ public interface MetricsDao extends SqlObject {
 
     Pattern VALID_TABLE_IDENTIFIER_PATTERN = Pattern.compile("^\"[A-Z][A-Z0-9_]+\"$");
 
+    default List<PortfolioMetrics> getPortfolioMetricsForDays(int days) {
+        return getPortfolioMetricsForDays(days, ProjectFilter.NONE);
+    }
+
     /**
-     * Compute the portfolio metrics for the projects accessible by the calling principal.
+     * Compute the portfolio metrics for the projects accessible by the calling principal,
+     * narrowed to the projects matching {@code filter}.
      * <p>
      * If portfolio ACL is disabled, or the principal is bypassing ACL in any other
-     * way, the query selects from the {@code PORTFOLIOMETRICS_GLOBAL} materialized view
+     * way, and no filter is given, the query selects from the {@code PORTFOLIOMETRICS_GLOBAL} materialized view
      * rather than performing ad-hoc aggregations. The assumption is that most users
      * will only have access to a small subset of projects, even if the entire portfolio
      * span multiple 10s of thousands of projects. But users who bypass ACL restrictions
@@ -76,8 +87,15 @@ public interface MetricsDao extends SqlObject {
      *
      * @see <a href="https://stackoverflow.com/a/66279403">generate_series quirk</a>
      */
+    default List<PortfolioMetrics> getPortfolioMetricsForDays(int days, ProjectFilter filter) {
+        final var filterConditions = new ArrayList<String>();
+        final var filterParams = new HashMap<String, Object>();
+        filter.appendTo(filterConditions, filterParams);
+        return getPortfolioMetricsForDays(days, filterConditions, filterParams);
+    }
+
     @SqlQuery("""
-            <#if apiProjectAclCondition?c_lower_case == 'true'>
+            <#if apiProjectAclCondition?c_lower_case == 'true' && !filterConditions?has_content>
             SELECT *
               FROM "PORTFOLIOMETRICS_GLOBAL"
              WHERE "LAST_OCCURRENCE" >= CAST(CURRENT_TIMESTAMP AT TIME ZONE 'UTC' AS date) - (INTERVAL '1 day' * (:days - 1))
@@ -94,6 +112,9 @@ public interface MetricsDao extends SqlObject {
                WHERE "INACTIVE_SINCE" IS NULL
                  AND "COLLECTION_LOGIC" IS NULL
                  AND ${apiProjectAclCondition}
+              <#list filterConditions as filterCondition>
+                 AND ${filterCondition}
+              </#list>
             ),
             latest_daily_project_metrics AS(
               SELECT date_range.metrics_date
@@ -186,7 +207,8 @@ public interface MetricsDao extends SqlObject {
              ORDER BY date_range.metrics_date;
             </#if>
             """)
-    List<PortfolioMetrics> getPortfolioMetricsForDays(@Bind int days);
+    List<PortfolioMetrics> getPortfolioMetricsForDays(
+            @Bind int days, @Define List<String> filterConditions, @BindMap Map<String, Object> filterParams);
 
     @SqlUpdate("""
             REFRESH MATERIALIZED VIEW CONCURRENTLY "PORTFOLIOMETRICS_GLOBAL"
