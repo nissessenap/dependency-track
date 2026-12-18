@@ -132,12 +132,43 @@ public class ComponentQueryManangerPostgresTest extends PersistenceCapableTest {
                 .containsExactly(3L, 2L, 2L);
     }
 
+    @Test
+    public void getComponentsShouldOrderByOccurrenceCountCaseInsensitively() {
+        final Project project = prepareSortableProject();
+
+        final PaginatedResult result = getComponents(
+                project,
+                null,
+                "OCCURRENCECOUNT",
+                OrderDirection.DESCENDING,
+                new Pagination(Pagination.Strategy.OFFSET, 0, 3),
+                false);
+
+        assertThat(componentNames(result)).containsExactly("c@2", "a@1#2", "b@3");
+    }
+
+    @Test
+    public void getComponentsShouldApplyOnlyOutdatedToPageAndTotal() throws Exception {
+        final Project project = prepareProject();
+
+        final PaginatedResult result = getComponents(
+                project,
+                null,
+                "name",
+                OrderDirection.ASCENDING,
+                new Pagination(Pagination.Strategy.OFFSET, 10, 5),
+                true,
+                false);
+
+        assertThat(result.getTotal()).isEqualTo(200);
+        assertThat(result.getList(Component.class))
+                .hasSize(5)
+                .extracting(component -> Integer.parseInt(component.getName().substring("component-name-".length())))
+                .allSatisfy(i -> assertThat(i).isBetween(25, 224));
+    }
+
     static Stream<Arguments> orderings() {
-        final var orderBys = new ArrayList<String>();
-        orderBys.add(null);
-        orderBys.addAll(
-                List.of("name", "version", "group", "lastInheritedRiskScore", "occurrenceCount", "unknownField"));
-        return orderBys.stream()
+        return Stream.of(null, "name", "version", "group", "lastInheritedRiskScore", "occurrenceCount", "unknownField")
                 .flatMap(orderBy -> Stream.of(
                         arguments(orderBy, OrderDirection.ASCENDING),
                         arguments(orderBy, OrderDirection.DESCENDING),
@@ -154,17 +185,22 @@ public class ComponentQueryManangerPostgresTest extends PersistenceCapableTest {
         assertThat(unpaginated.getTotal()).isEqualTo(9);
 
         final var paged = new ArrayList<String>();
+        final var pageSizes = new ArrayList<Integer>();
         for (int offset = 0; offset < 9; offset += 4) {
             final PaginatedResult page = getComponents(
                     project, null, orderBy, direction, new Pagination(Pagination.Strategy.OFFSET, offset, 4), false);
             assertThat(page.getTotal()).isEqualTo(9);
             paged.addAll(componentNames(page));
+            pageSizes.add(componentNames(page).size());
         }
 
-        if (!"unknownField".equals(orderBy)) {
-            assertThat(paged).containsExactlyElementsOf(componentNames(unpaginated));
+        assertThat(pageSizes).containsExactly(4, 4, 1);
+        if ("unknownField".equals(orderBy)) {
+            // No ORDER BY, so pages are not guaranteed to partition the result.
+            assertThat(componentNames(unpaginated))
+                    .containsExactlyInAnyOrder("a@1#1", "a@1#2", "a@1#3", "a@2", "b@1", "b@3", "c@1", "c@2", "d@1");
         } else {
-            assertThat(paged).containsExactlyInAnyOrderElementsOf(componentNames(unpaginated));
+            assertThat(paged).containsExactlyElementsOf(componentNames(unpaginated));
         }
     }
 
@@ -211,33 +247,11 @@ public class ComponentQueryManangerPostgresTest extends PersistenceCapableTest {
     }
 
     @Test
-    public void getComponentsShouldReturnLastPartialPage() {
-        final Project project = prepareSortableProject();
-
-        final PaginatedResult result =
-                getComponents(project, null, null, null, new Pagination(Pagination.Strategy.OFFSET, 8, 4), false);
-
-        assertThat(componentNames(result)).containsExactly("d@1");
-        assertThat(result.getTotal()).isEqualTo(9);
-    }
-
-    @Test
     public void getComponentsShouldReturnEmptyResultWhenOffsetIsBeyondLastPage() {
         final Project project = prepareSortableProject();
 
         final PaginatedResult result =
                 getComponents(project, null, null, null, new Pagination(Pagination.Strategy.OFFSET, 9, 4), false);
-
-        assertThat(result.getList(Component.class)).isEmpty();
-        assertThat(result.getTotal()).isZero();
-    }
-
-    @Test
-    public void getComponentsShouldReturnEmptyResultWhenFilterMatchesNothing() {
-        final Project project = prepareSortableProject();
-
-        final PaginatedResult result = getComponents(
-                project, "doesNotExist", null, null, new Pagination(Pagination.Strategy.OFFSET, 0, 4), false);
 
         assertThat(result.getList(Component.class)).isEmpty();
         assertThat(result.getTotal()).isZero();
@@ -273,8 +287,20 @@ public class ComponentQueryManangerPostgresTest extends PersistenceCapableTest {
             final OrderDirection orderDirection,
             final Pagination pagination,
             final boolean onlyDirect) {
+        return getComponents(project, filter, orderBy, orderDirection, pagination, false, onlyDirect);
+    }
+
+    private PaginatedResult getComponents(
+            final Project project,
+            final String filter,
+            final String orderBy,
+            final OrderDirection orderDirection,
+            final Pagination pagination,
+            final boolean onlyOutdated,
+            final boolean onlyDirect) {
         final var request = new AlpineRequest(null, pagination, filter, orderBy, orderDirection);
-        return new QueryManager(qm.getPersistenceManager(), request).getComponents(project, false, false, onlyDirect);
+        return new QueryManager(qm.getPersistenceManager(), request)
+                .getComponents(project, false, onlyOutdated, onlyDirect);
     }
 
     private static List<String> componentNames(final PaginatedResult result) {

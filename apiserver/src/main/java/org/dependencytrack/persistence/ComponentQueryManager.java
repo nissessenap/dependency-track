@@ -185,11 +185,9 @@ final class ComponentQueryManager extends QueryManager {
                 LEFT OUTER JOIN "LICENSE" "D0" ON "A0"."LICENSE_ID" = "D0"."ID"
                 """;
 
-        // Sort and paginate narrow rows first, so that wide columns (incl. JSONB) are only read for
-        // the requested page. The outer query repeats the ORDER BY because joins don't preserve order.
-        // The page is MATERIALIZED so it is computed once, even if the planner rescans it in a nested
-        // loop (e.g. when table statistics are missing). A derived table is needed because DataNucleus
-        // only accepts SQL queries starting with SELECT.
+        // Page narrow rows first so wide/JSONB columns are read only for the page. MATERIALIZED stops the
+        // planner re-running the page per row; the derived table is because DataNucleus requires a leading SELECT.
+        final String orderByColumn = getComponentsOrderByColumn();
         String pageQuery = """
                 SELECT "A0"."ID" AS "id",
                         "A0"."NAME" AS "name",
@@ -202,7 +200,7 @@ final class ComponentQueryManager extends QueryManager {
                 INNER JOIN "PROJECT" "B0" ON "A0"."PROJECT_ID" = "B0"."ID"
                 WHERE "A0"."PROJECT_ID" = :projectId
                 """.formatted(
-                        "occurrenceCount".equalsIgnoreCase(orderBy)
+                        "\"occurrenceCount\"".equals(orderByColumn)
                                 ? "(SELECT COUNT(*) FROM \"COMPONENT_OCCURRENCE\" WHERE \"COMPONENT_ID\" = \"A0\".\"ID\") AS \"occurrenceCount\","
                                 : "");
 
@@ -234,7 +232,7 @@ final class ComponentQueryManager extends QueryManager {
                     """;
         }
 
-        final String orderByClause = getComponentsOrderByClause();
+        final String orderByClause = getComponentsOrderByClause(orderByColumn);
         pageQuery += orderByClause;
         if (pagination != null && pagination.isPaginated()) {
             pageQuery += """
@@ -265,22 +263,26 @@ final class ComponentQueryManager extends QueryManager {
         return new PaginatedResult().objects(components).total(totalCount);
     }
 
-    private String getComponentsOrderByClause() {
+    private String getComponentsOrderByColumn() {
+        if (orderBy == null) {
+            return null;
+        }
+        return switch (orderBy.toLowerCase(Locale.ROOT)) {
+            case "name" -> "\"name\"";
+            case "version" -> "\"version\"";
+            case "group" -> "\"group\"";
+            case "lastinheritedriskscore" -> "\"lastInheritedRiskScore\"";
+            case "occurrencecount" -> "\"occurrenceCount\"";
+            default -> null;
+        };
+    }
+
+    private String getComponentsOrderByClause(final String column) {
         if (orderBy == null) {
             return """
                     ORDER BY "name", "version" DESC, "id"
                     """;
         }
-
-        final String column =
-                switch (orderBy.toLowerCase(Locale.ROOT)) {
-                    case "name" -> "\"name\"";
-                    case "version" -> "\"version\"";
-                    case "group" -> "\"group\"";
-                    case "lastinheritedriskscore" -> "\"lastInheritedRiskScore\"";
-                    case "occurrencecount" -> "\"occurrenceCount\"";
-                    default -> null;
-                };
         if (column == null) {
             return "";
         }
