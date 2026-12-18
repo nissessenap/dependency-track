@@ -114,9 +114,7 @@ public class ComponentsResourceTest extends ResourceTest {
                     "purlCoordinates" : "pkg:maven/org.acme/abc",
                     "project" : {
                       "name" : "acme",
-                      "uuid" : "${json-unit.any-string}",
-                      "isLatest" : false,
-                      "active" : true
+                      "uuid" : "${json-unit.any-string}"
                     },
                     "uuid" : "${json-unit.any-string}",
                     "expandDependencyGraph" : false,
