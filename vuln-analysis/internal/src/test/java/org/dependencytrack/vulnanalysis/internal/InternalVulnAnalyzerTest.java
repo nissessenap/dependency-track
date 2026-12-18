@@ -23,6 +23,7 @@ import io.smallrye.config.SmallRyeConfigBuilder;
 import org.cyclonedx.proto.v1_7.Bom;
 import org.cyclonedx.proto.v1_7.Component;
 import org.cyclonedx.proto.v1_7.Vulnerability;
+import org.cyclonedx.proto.v1_7.VulnerabilityAffects;
 import org.dependencytrack.common.datasource.DataSourceRegistry;
 import org.dependencytrack.plugin.testing.ExtensionContextBuilder;
 import org.dependencytrack.plugin.testing.MockConfigRegistry;
@@ -1986,6 +1987,47 @@ class InternalVulnAnalyzerTest {
         public Range havingEndExcluding(final String endExcluding) {
             return new Range(this.startIncluding, this.startExcluding, this.endIncluding, endExcluding);
         }
+    }
+
+    @Test
+    void shouldMatchPurlsAcrossQueryBatches() throws Exception {
+        // Components at and around batch boundaries, with and without PURL namespace,
+        // to ensure results of every batch are mapped back to the right components.
+        final var matchingIndexes = new int[] {0, 24, 25, 99, 100, 249, 250, 251, 499, 500, 999, 1000, 1199};
+
+        jdbi.useTransaction(handle -> {
+            for (final int i : matchingIndexes) {
+                final long vulnDbId = createVulnerability(handle, "GHSA-batch-" + i, "GITHUB");
+                createPurlVulnerableSoftware(handle, batchTestPurl(i, null), WITHOUT_RANGE, vulnDbId);
+            }
+        });
+
+        final var bomBuilder = Bom.newBuilder();
+        for (int i = 0; i < 1200; i++) {
+            bomBuilder.addComponents(Component.newBuilder()
+                    .setBomRef(String.valueOf(i))
+                    .setName("lib-" + i)
+                    .setPurl(batchTestPurl(i, "1.0.0"))
+                    .build());
+        }
+
+        final Bom vdr = analyzer.analyze(bomBuilder.build());
+
+        assertThat(vdr.getVulnerabilitiesList())
+                .extracting(Vulnerability::getId)
+                .containsExactlyInAnyOrderElementsOf(Arrays.stream(matchingIndexes)
+                        .mapToObj(i -> "GHSA-batch-" + i)
+                        .toList());
+        assertThat(vdr.getVulnerabilitiesList())
+                .allSatisfy(vuln -> assertThat(vuln.getAffectsList())
+                        .extracting(VulnerabilityAffects::getRef)
+                        .containsExactly(vuln.getId().substring("GHSA-batch-".length())));
+    }
+
+    private static String batchTestPurl(int i, String version) {
+        // Alternate between PURLs with and without namespace.
+        final String purl = i % 2 == 0 ? "pkg:maven/com.acme/lib-" + i : "pkg:npm/lib-" + i;
+        return version != null ? purl + "@" + version : purl;
     }
 
     @Test

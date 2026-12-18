@@ -77,6 +77,11 @@ final class InternalVulnAnalyzer implements VulnAnalyzer {
     private static final Pattern EFFECTIVELY_ZERO_PATTERN = Pattern.compile("^0(\\.0)*$");
     private static final String INTERNAL_VULN_ID_PROPERTY = "dependencytrack:internal:vulnerability-id";
     private static final int QUERY_BATCH_SIZE = 25;
+    // PURL lookups are index probes, so per-query overhead dominates at small batches.
+    // Past ~150 coordinates the planner's row estimate for the UNNEST join collapses
+    // (estimated 3 rows, actual hundreds) and it switches to parallel or seq-scan join plans
+    // that are slower than several small queries. 100 stays clear of that.
+    private static final int PURL_QUERY_BATCH_SIZE = 100;
 
     private final Jdbi jdbi;
 
@@ -127,7 +132,7 @@ final class InternalVulnAnalyzer implements VulnAnalyzer {
         }
 
         for (final var batch : (Iterable<List<PurlCoordinate>>) () -> purlCoordinates.stream()
-                .gather(Gatherers.windowFixed(QUERY_BATCH_SIZE))
+                .gather(Gatherers.windowFixed(PURL_QUERY_BATCH_SIZE))
                 .iterator()) {
             if (Thread.interrupted()) {
                 throw new InterruptedException("Interrupted before all components could be analyzed");
