@@ -2,6 +2,10 @@ CREATE OR REPLACE PROCEDURE "UPDATE_COMPONENT_METRICS"(
   component_uuid UUID
 )
   LANGUAGE "plpgsql"
+  -- JIT compilation costs more than it saves for this per-project workload
+  -- (cost estimates exceed jit_above_cost for projects with a few thousand components).
+  -- Same rationale as PaginationSupport#withJitDisabled.
+  SET jit = off
 AS
 $$
 DECLARE
