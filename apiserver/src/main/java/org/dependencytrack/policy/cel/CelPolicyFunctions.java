@@ -22,6 +22,7 @@ import com.github.packageurl.MalformedPackageURLException;
 import com.github.packageurl.PackageURL;
 import io.github.nscuro.versatile.Vers;
 import io.github.nscuro.versatile.VersException;
+import io.github.nscuro.versatile.spi.InvalidVersionException;
 import org.dependencytrack.model.RepositoryType;
 import org.dependencytrack.parser.spdx.expression.SpdxExpressions;
 import org.dependencytrack.policy.cel.persistence.CelPolicyDao;
@@ -45,6 +46,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
 
@@ -64,6 +66,19 @@ final class CelPolicyFunctions {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(CelPolicyFunctions.class);
 
+    // Bound per project evaluation by CelPolicyEngine and CelVulnerabilityPolicyEvaluator; keyed by template only.
+    static final ScopedValue<EvaluationMemo> EVALUATION_MEMO = ScopedValue.newInstance();
+
+    static final class EvaluationMemo {
+        private final long projectId;
+        private final Map<Component, Boolean> dependsOnByTemplate = new HashMap<>();
+        private final Map<Component, Set<UUID>> dependencyUuidsByDependentTemplate = new HashMap<>();
+
+        EvaluationMemo(long projectId) {
+            this.projectId = projectId;
+        }
+    }
+
     private CelPolicyFunctions() {}
 
     static boolean dependsOn(final Project project, final Component component) {
@@ -81,6 +96,14 @@ final class CelPolicyFunctions {
             return false;
         }
 
+        return EVALUATION_MEMO
+                .get()
+                .dependsOnByTemplate
+                .computeIfAbsent(
+                        component, _ -> queryDependsOn(UUID.fromString(project.getUuid()), compositeNodeFilter));
+    }
+
+    private static boolean queryDependsOn(UUID projectUuid, CompositeDependencyNodeFilter compositeNodeFilter) {
         try (final Handle jdbiHandle = openJdbiHandle()) {
             if (!compositeNodeFilter.hasInMemoryFilters()) {
                 final Query query = jdbiHandle.createQuery("""
@@ -99,7 +122,7 @@ final class CelPolicyFunctions {
                                 "%s#dependsOn_withoutInMemoryFilters"
                                         .formatted(CelPolicyFunctions.class.getSimpleName()))
                         .define("filters", compositeNodeFilter.sqlFiltersConjunctive())
-                        .bind("projectUuid", UUID.fromString(project.getUuid()))
+                        .bind("projectUuid", projectUuid)
                         .bindMap(compositeNodeFilter.sqlFilterParams())
                         .mapTo(Long.class)
                         .map(count -> count > 0)
@@ -123,7 +146,7 @@ final class CelPolicyFunctions {
                             "%s#dependsOn_withInMemoryFilters".formatted(CelPolicyFunctions.class.getSimpleName()))
                     .define("filters", compositeNodeFilter.sqlFiltersConjunctive())
                     .define("selectColumnNames", compositeNodeFilter.sqlSelectColumns())
-                    .bind("projectUuid", UUID.fromString(project.getUuid()))
+                    .bind("projectUuid", projectUuid)
                     .bindMap(compositeNodeFilter.sqlFilterParams())
                     .map(ConstructorMapper.of(DependencyNode.class))
                     .stream()
@@ -146,113 +169,45 @@ final class CelPolicyFunctions {
             return false;
         }
 
-        try (final Handle jdbiHandle = openJdbiHandle()) {
-            if (!compositeNodeFilter.hasInMemoryFilters()) {
-                final Query query = jdbiHandle.createQuery("""
-                        WITH RECURSIVE "CTE_PROJECT" AS (
-                          SELECT "PROJECT_ID" AS "ID"
-                            FROM "COMPONENT"
-                           WHERE "UUID" = :dependencyUuid
-                        ),
-                        "CTE_MATCHES" AS (
-                          SELECT "ID"
-                            FROM "COMPONENT"
-                           WHERE "PROJECT_ID" = (SELECT "ID" FROM "CTE_PROJECT")
-                             AND "DIRECT_DEPENDENCIES" IS NOT NULL
-                             AND ${filters}
-                        ),
-                        "CTE_DEPENDENTS" ("UUID", "PROJECT_ID", "FOUND") AS (
-                          SELECT "C"."UUID"                                       AS "UUID"
-                               , "C"."PROJECT_ID"                                 AS "PROJECT_ID"
-                               , ("C"."ID" = ANY(SELECT "ID" FROM "CTE_MATCHES")) AS "FOUND"
-                            FROM "COMPONENT" AS "C"
-                           WHERE EXISTS(SELECT 1 FROM "CTE_MATCHES")
-                             AND "C"."PROJECT_ID" = (SELECT "ID" FROM "CTE_PROJECT")
-                             AND "C"."DIRECT_DEPENDENCIES" @> JSONB_BUILD_ARRAY(JSONB_BUILD_OBJECT('uuid', :dependencyUuid))
-                          UNION
-                          SELECT "C"."UUID"                                       AS "UUID"
-                               , "C"."PROJECT_ID"                                 AS "PROJECT_ID"
-                               , ("C"."ID" = ANY(SELECT "ID" FROM "CTE_MATCHES")) AS "FOUND"
-                            FROM "COMPONENT" AS "C"
-                           INNER JOIN "CTE_DEPENDENTS" AS "PREVIOUS"
-                              ON "PREVIOUS"."PROJECT_ID" = "C"."PROJECT_ID"
-                           WHERE NOT "PREVIOUS"."FOUND"
-                             AND "C"."DIRECT_DEPENDENCIES" @> JSONB_BUILD_ARRAY(JSONB_BUILD_OBJECT('uuid', "PREVIOUS"."UUID"))
-                        )
-                        SELECT BOOL_OR("FOUND")
-                          FROM "CTE_DEPENDENTS"
-                        """);
+        final EvaluationMemo memo = EVALUATION_MEMO.get();
+        return memo.dependencyUuidsByDependentTemplate
+                .computeIfAbsent(dependentTemplate, _ -> queryDependencyUuids(memo.projectId, compositeNodeFilter))
+                .contains(UUID.fromString(dependencyComponent.getUuid()));
+    }
 
-                return query.define(
-                                ATTRIBUTE_QUERY_NAME,
-                                "%s#isDependencyOf_withoutInMemoryFilters"
-                                        .formatted(CelPolicyFunctions.class.getSimpleName()))
-                        .define("filters", compositeNodeFilter.sqlFiltersConjunctive())
-                        .bind("dependencyUuid", UUID.fromString(dependencyComponent.getUuid()))
-                        .bindMap(compositeNodeFilter.sqlFilterParams())
-                        .mapTo(Boolean.class)
-                        .findOne()
-                        .orElse(false);
+    private static Set<UUID> queryDependencyUuids(long projectId, CompositeDependencyNodeFilter compositeNodeFilter) {
+        try (final Handle jdbiHandle = openJdbiHandle()) {
+            final List<Long> matchedComponentIds =
+                    queryMatchingComponentIds(jdbiHandle, projectId, compositeNodeFilter, "isDependencyOf_matches");
+            if (matchedComponentIds.isEmpty()) {
+                return Set.of();
             }
 
             final Query query = jdbiHandle.createQuery("""
-                    WITH RECURSIVE "CTE_PROJECT" AS (
-                      SELECT "PROJECT_ID" AS "ID"
-                        FROM "COMPONENT"
-                       WHERE "UUID" = :dependencyUuid
-                    ),
-                    "CTE_MATCHES" AS (
-                      SELECT "ID"
-                        FROM "COMPONENT"
-                       WHERE "PROJECT_ID" = (SELECT "ID" FROM "CTE_PROJECT")
-                         AND "DIRECT_DEPENDENCIES" IS NOT NULL
-                         AND ${filters}
-                    ),
-                    "CTE_DEPENDENTS" ("UUID", "PROJECT_ID", ${selectColumnNames?join(", ", "", ", ")} "FOUND") AS (
-                      SELECT "C"."UUID" AS "UUID"
-                           , "C"."PROJECT_ID" AS "PROJECT_ID"
-                           <#list selectColumnNames as columnName>
-                           , CASE
-                               WHEN ("C"."ID" = ANY(SELECT "ID" FROM "CTE_MATCHES"))
-                               THEN "C".${columnName}
-                             END AS ${columnName}
-                           </#list>
-                           , ("C"."ID" = ANY(SELECT "ID" FROM "CTE_MATCHES")) AS "FOUND"
-                        FROM "COMPONENT" AS "C"
-                       WHERE EXISTS(SELECT 1 FROM "CTE_MATCHES")
-                         AND "C"."PROJECT_ID" = (SELECT "ID" FROM "CTE_PROJECT")
-                         AND "C"."DIRECT_DEPENDENCIES" @> JSONB_BUILD_ARRAY(JSONB_BUILD_OBJECT('uuid', :dependencyUuid))
+                    WITH RECURSIVE dependency (uuid) AS (
+                      SELECT CAST(direct_dependency ->> 'uuid' AS UUID)
+                        FROM "COMPONENT" AS c
+                       CROSS JOIN JSONB_ARRAY_ELEMENTS(c."DIRECT_DEPENDENCIES") AS direct_dependency
+                       WHERE c."ID" = ANY(:matchedComponentIds)
                       UNION
-                      SELECT "C"."UUID" AS "UUID"
-                           , "C"."PROJECT_ID" AS "PROJECT_ID"
-                           <#list selectColumnNames as columnName>
-                           , CASE
-                               WHEN ("C"."ID" = ANY(SELECT "ID" FROM "CTE_MATCHES"))
-                               THEN "C".${columnName}
-                             END AS ${columnName}
-                           </#list>
-                           , ("C"."ID" = ANY(SELECT "ID" FROM "CTE_MATCHES")) AS "FOUND"
-                        FROM "COMPONENT" AS "C"
-                       INNER JOIN "CTE_DEPENDENTS" AS "PREVIOUS"
-                          ON "PREVIOUS"."PROJECT_ID" = "C"."PROJECT_ID"
-                       WHERE "C"."DIRECT_DEPENDENCIES" @> JSONB_BUILD_ARRAY(JSONB_BUILD_OBJECT('uuid', "PREVIOUS"."UUID"))
+                      SELECT CAST(direct_dependency ->> 'uuid' AS UUID)
+                        FROM dependency
+                       INNER JOIN "COMPONENT" AS c
+                          ON c."UUID" = dependency.uuid
+                       CROSS JOIN JSONB_ARRAY_ELEMENTS(c."DIRECT_DEPENDENCIES") AS direct_dependency
+                       WHERE c."PROJECT_ID" = :projectId
                     )
-                    SELECT ${selectColumnNames?join(", ")}
-                      FROM "CTE_DEPENDENTS"
-                     WHERE "FOUND"
+                    SELECT uuid
+                      FROM dependency
                     """);
 
-            return query
-                    .define(
+            return query.define(
                             ATTRIBUTE_QUERY_NAME,
-                            "%s#isDependencyOf_withInMemoryFilters".formatted(CelPolicyFunctions.class.getSimpleName()))
-                    .define("filters", compositeNodeFilter.sqlFiltersConjunctive())
-                    .define("selectColumnNames", compositeNodeFilter.sqlSelectColumns())
-                    .bind("dependencyUuid", UUID.fromString(dependencyComponent.getUuid()))
-                    .bindMap(compositeNodeFilter.sqlFilterParams())
-                    .map(ConstructorMapper.of(DependencyNode.class))
-                    .stream()
-                    .anyMatch(compositeNodeFilter.inMemoryFiltersConjunctive());
+                            "%s#isDependencyOf_dependencies".formatted(CelPolicyFunctions.class.getSimpleName()))
+                    .bind("projectId", projectId)
+                    .bindArray("matchedComponentIds", Long.class, matchedComponentIds)
+                    .mapTo(UUID.class)
+                    .set();
         }
     }
 
@@ -276,32 +231,11 @@ final class CelPolicyFunctions {
                 return false;
             }
 
-            final Query matchesQuery = jdbiHandle.createQuery("""
-                    WITH "CTE_PROJECT" AS (
-                      SELECT "PROJECT_ID" AS "ID"
-                        FROM "COMPONENT"
-                       WHERE "UUID" = :dependencyUuid
-                    )
-                    SELECT ${selectColumnNames?join(", ", "", ", ")} "ID"
-                      FROM "COMPONENT"
-                     WHERE "PROJECT_ID" = (SELECT "ID" FROM "CTE_PROJECT")
-                       AND "DIRECT_DEPENDENCIES" IS NOT NULL
-                       AND ${filters}
-                    """);
-
-            final List<Long> matchedComponentIds = matchesQuery
-                    .define(
-                            ATTRIBUTE_QUERY_NAME,
-                            "%s#isExclusiveDependencyOf_matches".formatted(CelPolicyFunctions.class.getSimpleName()))
-                    .define("filters", compositeNodeFilter.sqlFiltersConjunctive())
-                    .define("selectColumnNames", compositeNodeFilter.sqlSelectColumns())
-                    .bind("dependencyUuid", UUID.fromString(dependencyComponent.getUuid()))
-                    .bindMap(compositeNodeFilter.sqlFilterParams())
-                    .map(ConstructorMapper.of(DependencyNode.class))
-                    .stream()
-                    .filter(compositeNodeFilter.inMemoryFiltersConjunctive())
-                    .map(DependencyNode::id)
-                    .toList();
+            final List<Long> matchedComponentIds = queryMatchingComponentIds(
+                    jdbiHandle,
+                    EVALUATION_MEMO.get().projectId,
+                    compositeNodeFilter,
+                    "isExclusiveDependencyOf_matches");
             if (matchedComponentIds.isEmpty()) {
                 return false;
             }
@@ -360,6 +294,29 @@ final class CelPolicyFunctions {
                     .mapTo(Boolean.class)
                     .one();
         }
+    }
+
+    private static List<Long> queryMatchingComponentIds(
+            Handle jdbiHandle, long projectId, CompositeDependencyNodeFilter compositeNodeFilter, String queryName) {
+        final Query query = jdbiHandle.createQuery("""
+                SELECT ${selectColumnNames?join(", ", "", ", ")} "ID"
+                  FROM "COMPONENT"
+                 WHERE "PROJECT_ID" = :projectId
+                   AND "DIRECT_DEPENDENCIES" IS NOT NULL
+                   AND ${filters}
+                """);
+
+        return query
+                .define(ATTRIBUTE_QUERY_NAME, "%s#%s".formatted(CelPolicyFunctions.class.getSimpleName(), queryName))
+                .define("filters", compositeNodeFilter.sqlFiltersConjunctive())
+                .define("selectColumnNames", compositeNodeFilter.sqlSelectColumns())
+                .bind("projectId", projectId)
+                .bindMap(compositeNodeFilter.sqlFilterParams())
+                .map(ConstructorMapper.of(DependencyNode.class))
+                .stream()
+                .filter(compositeNodeFilter.inMemoryFiltersConjunctive())
+                .map(DependencyNode::id)
+                .toList();
     }
 
     static boolean isDirectDependencyOf(final Component dependencyComponent, final Component dependentTemplate) {
@@ -634,7 +591,7 @@ final class CelPolicyFunctions {
                     sqlFilterParams.put("versionRegex", substringAfter(component.getVersion(), VALUE_PREFIX_REGEX));
                 } else if (component.getVersion().startsWith(VALUE_PREFIX_VERS)) {
                     final Vers vers = Vers.parseLenient(component.getVersion());
-                    inMemoryFilters.add(node -> node.version() != null && vers.contains(node.version()));
+                    inMemoryFilters.add(node -> node.version() != null && containsVersion(vers, node.version()));
                     sqlSelectColumns.add("\"VERSION\"");
                 } else {
                     sqlFilters.add("\"VERSION\" = :version");
@@ -689,6 +646,16 @@ final class CelPolicyFunctions {
             }
 
             return new CompositeDependencyNodeFilter(sqlFilters, sqlFilterParams, sqlSelectColumns, inMemoryFilters);
+        }
+
+        // Not throwing: one unparsable version would otherwise fail the condition for the whole project.
+        private static boolean containsVersion(Vers vers, String version) {
+            try {
+                return vers.contains(version);
+            } catch (InvalidVersionException e) {
+                LOGGER.debug("Version {} is not valid for range {}", version, vers, e);
+                return false;
+            }
         }
 
         boolean hasSqlFilters() {
