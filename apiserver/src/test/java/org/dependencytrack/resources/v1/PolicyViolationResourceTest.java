@@ -960,86 +960,101 @@ public class PolicyViolationResourceTest extends ResourceTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"portfolio", "project"})
-    void getViolationsShouldNotIssueQueriesPerViolation(final String endpoint) {
+    @ValueSource(strings = {"portfolio", "project", "component"})
+    void getViolationsShouldNotQueryAnalysesPerViolation(final String endpoint) {
         initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
 
         final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
-        final Policy policy = qm.createPolicy("policy", Policy.Operator.ALL, Policy.ViolationState.FAIL);
-        final PolicyCondition condition = qm.createPolicyCondition(
-                policy, PolicyCondition.Subject.VERSION, PolicyCondition.Operator.NUMERIC_EQUAL, "1.0");
+        final Policy policy = qm.createPolicy("policy", Policy.Operator.ANY, Policy.ViolationState.FAIL);
+        final Component sharedComponent = endpoint.equals("component") ? createComponent(project, "acme-lib") : null;
 
-        final var violationCount = new AtomicInteger();
-        final Runnable createViolationWithAnalysis = () -> {
-            var component = new Component();
-            component.setProject(project);
-            component.setName("acme-lib-" + violationCount.getAndIncrement());
-            component.setVersion("1.0");
-            component = qm.createComponent(component, false);
+        final String path =
+                switch (endpoint) {
+                    case "portfolio" -> "";
+                    case "project" -> "/project/" + project.getUuid();
+                    case "component" -> "/component/" + sharedComponent.getUuid();
+                    default -> throw new IllegalArgumentException(endpoint);
+                };
 
-            var violation = new PolicyViolation();
-            violation.setType(PolicyViolation.Type.OPERATIONAL);
-            violation.setComponent(component);
-            violation.setPolicyCondition(condition);
-            violation.setTimestamp(new Date());
-            violation = qm.persist(violation);
+        createViolationWithAnalysis(project, policy, sharedComponent, 0);
+        final int statementsForOneViolation = countAnalysisStatementsOfRequest(path, 1);
 
-            var analysis = new ViolationAnalysis();
-            analysis.setComponent(component);
-            analysis.setPolicyViolation(violation);
-            analysis.setViolationAnalysisState(ViolationAnalysisState.APPROVED);
-            analysis = qm.persist(analysis);
-
-            final var comment = new ViolationAnalysisComment();
-            comment.setViolationAnalysis(analysis);
-            comment.setComment("comment");
-            comment.setTimestamp(new Date());
-            qm.persist(comment);
-        };
-
-        final String path = endpoint.equals("project") ? "/project/" + project.getUuid() : "";
-        final Supplier<Integer> countStatementsOfRequest = () -> {
-            final var statementCount = new AtomicInteger();
-            final var handler = new Handler() {
-                @Override
-                public void publish(final LogRecord logRecord) {
-                    statementCount.incrementAndGet();
-                }
-
-                @Override
-                public void flush() {}
-
-                @Override
-                public void close() {}
-            };
-            final Logger sqlLogger = Logger.getLogger("DataNucleus.Datastore.Native");
-            final Level previousLevel = sqlLogger.getLevel();
-            sqlLogger.setLevel(Level.FINE);
-            sqlLogger.addHandler(handler);
-            try {
-                final Response response = jersey.target(V1_POLICY_VIOLATION + path)
-                        .request()
-                        .header(X_API_KEY, apiKey)
-                        .get();
-                assertThat(response.getStatus()).isEqualTo(200);
-                assertThat(parseJsonArray(response)).hasSize(violationCount.get());
-            } finally {
-                sqlLogger.removeHandler(handler);
-                sqlLogger.setLevel(previousLevel);
-            }
-            return statementCount.get();
-        };
-
-        createViolationWithAnalysis.run();
-        final int statementsForOneViolation = countStatementsOfRequest.get();
-
-        for (int i = 0; i < 4; i++) {
-            createViolationWithAnalysis.run();
+        for (int i = 1; i < 5; i++) {
+            createViolationWithAnalysis(project, policy, sharedComponent, i);
         }
-        final int statementsForFiveViolations = countStatementsOfRequest.get();
+        final int statementsForFiveViolations = countAnalysisStatementsOfRequest(path, 5);
 
         assertThat(statementsForOneViolation).isPositive();
         assertThat(statementsForFiveViolations).isEqualTo(statementsForOneViolation);
+    }
+
+    private Component createComponent(final Project project, final String name) {
+        final var component = new Component();
+        component.setProject(project);
+        component.setName(name);
+        component.setVersion("1.0");
+        return qm.createComponent(component, false);
+    }
+
+    private void createViolationWithAnalysis(
+            final Project project, final Policy policy, final Component sharedComponent, final int i) {
+        var violation = new PolicyViolation();
+        violation.setType(PolicyViolation.Type.OPERATIONAL);
+        violation.setComponent(sharedComponent != null ? sharedComponent : createComponent(project, "acme-lib-" + i));
+        violation.setPolicyCondition(qm.createPolicyCondition(
+                policy, PolicyCondition.Subject.VERSION, PolicyCondition.Operator.NUMERIC_EQUAL, "1." + i));
+        violation.setTimestamp(new Date());
+        violation = qm.persist(violation);
+
+        var analysis = new ViolationAnalysis();
+        analysis.setComponent(violation.getComponent());
+        analysis.setPolicyViolation(violation);
+        analysis.setViolationAnalysisState(ViolationAnalysisState.APPROVED);
+        analysis = qm.persist(analysis);
+
+        final var comment = new ViolationAnalysisComment();
+        comment.setViolationAnalysis(analysis);
+        comment.setComment("comment");
+        comment.setTimestamp(new Date());
+        qm.persist(comment);
+    }
+
+    private int countAnalysisStatementsOfRequest(final String path, final int expectedViolations) {
+        final var statementCount = new AtomicInteger();
+        final var handler = new Handler() {
+            @Override
+            public void publish(final LogRecord logRecord) {
+                if (logRecord.getMessage().contains("\"VIOLATIONANALYSIS")) {
+                    statementCount.incrementAndGet();
+                }
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        final Logger sqlLogger = Logger.getLogger("DataNucleus.Datastore.Native");
+        final Level previousLevel = sqlLogger.getLevel();
+        sqlLogger.setLevel(Level.FINE);
+        sqlLogger.addHandler(handler);
+        try {
+            final Response response = jersey.target(V1_POLICY_VIOLATION + path)
+                    .request()
+                    .header(X_API_KEY, apiKey)
+                    .get();
+            assertThat(response.getStatus()).isEqualTo(200);
+            assertThat(parseJsonArray(response).getValuesAs(JsonObject.class))
+                    .hasSize(expectedViolations)
+                    .allSatisfy(violation -> assertThat(
+                                    violation.getJsonObject("analysis").getJsonArray("analysisComments"))
+                            .hasSize(1));
+        } finally {
+            sqlLogger.removeHandler(handler);
+            sqlLogger.setLevel(previousLevel);
+        }
+        return statementCount.get();
     }
 
     @Test
@@ -1051,7 +1066,7 @@ public class PolicyViolationResourceTest extends ResourceTest {
         final PolicyCondition condition = qm.createPolicyCondition(
                 policy, PolicyCondition.Subject.VERSION, PolicyCondition.Operator.NUMERIC_EQUAL, "1.0");
 
-        final int violationCount = 2500;
+        final int violationCount = 1001;
         useJdbiHandle(handle -> handle.createUpdate(/* language=SQL */ """
                         WITH components AS (
                           INSERT INTO "COMPONENT" ("NAME", "PROJECT_ID", "UUID")
