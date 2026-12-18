@@ -125,6 +125,15 @@ public final class CelPolicyEngine {
             return;
         }
 
+        ScopedValue.where(CelPolicyFunctions.EVALUATION_MEMO, new CelPolicyFunctions.EvaluationMemo(projectId))
+                .call(() -> {
+                    evaluate(projectId);
+                    return null;
+                });
+    }
+
+    private void evaluate(long projectId) throws InterruptedException {
+
         LOGGER.debug("Fetching applicable policies");
         final List<Policy> applicablePolicies =
                 withJdbiHandle(handle -> new CelPolicyDao(handle).getApplicablePolicies(projectId));

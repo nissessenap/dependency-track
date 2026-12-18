@@ -20,6 +20,9 @@ package org.dependencytrack.policy.cel;
 
 import alpine.model.IConfigProperty;
 import com.github.packageurl.PackageURL;
+import io.micrometer.core.instrument.Metrics;
+import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.dependencytrack.PersistenceCapableTest;
 import org.dependencytrack.epss.Epss;
 import org.dependencytrack.epss.EpssDao;
@@ -57,19 +60,23 @@ import org.dependencytrack.pkgmetadata.PackageMetadataDao;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -1771,6 +1778,351 @@ class CelPolicyEngineTest extends PersistenceCapableTest {
 
         assertThat(qm.getAllPolicyViolations(componentA)).isEmpty();
         assertThat(qm.getAllPolicyViolations(componentB)).hasSize(1);
+    }
+
+    @Test
+    void testEvaluateProjectWithFuncComponentIsDependencyOfComponentWithTransitiveDiamondAndCycle() throws Exception {
+        final var policy = qm.createPolicy("policy", Policy.Operator.ANY, Policy.ViolationState.FAIL);
+        qm.createPolicyCondition(
+                policy,
+                PolicyCondition.Subject.EXPRESSION,
+                PolicyCondition.Operator.MATCHES,
+                """
+                component.is_dependency_of(v1.Component{name: "a"})
+                """,
+                PolicyViolation.Type.OPERATIONAL);
+
+        final var project = new Project();
+        project.setName("acme-app");
+        qm.persist(project);
+
+        // * -> g -> a -> b -> d -> e -> d
+        //           \-> c -/
+        //           \-> (uuid of no component)
+        // f is not part of the graph.
+        final Component a = createComponent(project, "a");
+        final Component b = createComponent(project, "b");
+        final Component c = createComponent(project, "c");
+        final Component d = createComponent(project, "d");
+        final Component e = createComponent(project, "e");
+        final Component f = createComponent(project, "f");
+        final Component g = createComponent(project, "g");
+        setDirectDependencies(project, g);
+        setDirectDependencies(g, a);
+        a.setDirectDependencies("[%s, %s, {\"uuid\": \"%s\"}]"
+                .formatted(new ComponentIdentity(b).toJSON(), new ComponentIdentity(c).toJSON(), UUID.randomUUID()));
+        qm.persist(a);
+        setDirectDependencies(b, d);
+        setDirectDependencies(c, d);
+        setDirectDependencies(d, e);
+        setDirectDependencies(e, d);
+
+        new CelPolicyEngine().evaluateProject(project.getUuid());
+
+        assertThat(qm.getAllPolicyViolations(a)).isEmpty();
+        assertThat(qm.getAllPolicyViolations(b)).hasSize(1);
+        assertThat(qm.getAllPolicyViolations(c)).hasSize(1);
+        assertThat(qm.getAllPolicyViolations(d)).hasSize(1);
+        assertThat(qm.getAllPolicyViolations(e)).hasSize(1);
+        assertThat(qm.getAllPolicyViolations(f)).isEmpty();
+        assertThat(qm.getAllPolicyViolations(g)).isEmpty();
+    }
+
+    @Test
+    void testEvaluateProjectWithFuncComponentIsDependencyOfComponentWithCycleThroughMatch() throws Exception {
+        final var policy = qm.createPolicy("policy", Policy.Operator.ANY, Policy.ViolationState.FAIL);
+        qm.createPolicyCondition(
+                policy,
+                PolicyCondition.Subject.EXPRESSION,
+                PolicyCondition.Operator.MATCHES,
+                """
+                component.is_dependency_of(v1.Component{name: "a"})
+                """,
+                PolicyViolation.Type.OPERATIONAL);
+
+        final var project = new Project();
+        project.setName("acme-app");
+        qm.persist(project);
+
+        final Component a = createComponent(project, "a");
+        final Component b = createComponent(project, "b");
+        setDirectDependencies(project, a);
+        setDirectDependencies(a, b);
+        setDirectDependencies(b, a);
+
+        new CelPolicyEngine().evaluateProject(project.getUuid());
+
+        assertThat(qm.getAllPolicyViolations(a)).hasSize(1);
+        assertThat(qm.getAllPolicyViolations(b)).hasSize(1);
+    }
+
+    @Test
+    void testEvaluateProjectWithFuncComponentIsDependencyOfComponentWithoutMatch() throws Exception {
+        final var policy = qm.createPolicy("policy", Policy.Operator.ANY, Policy.ViolationState.FAIL);
+        qm.createPolicyCondition(
+                policy,
+                PolicyCondition.Subject.EXPRESSION,
+                PolicyCondition.Operator.MATCHES,
+                """
+                component.is_dependency_of(v1.Component{name: "does-not-exist"})
+                """,
+                PolicyViolation.Type.OPERATIONAL);
+
+        final var project = new Project();
+        project.setName("acme-app");
+        qm.persist(project);
+
+        final Component a = createComponent(project, "a");
+        final Component b = createComponent(project, "b");
+        setDirectDependencies(project, a);
+        setDirectDependencies(a, b);
+
+        new CelPolicyEngine().evaluateProject(project.getUuid());
+
+        assertThat(qm.getAllPolicyViolations(project)).isEmpty();
+    }
+
+    @Test
+    void testEvaluateProjectWithFuncComponentIsDependencyOfMultipleComponents() throws Exception {
+        final var policy = qm.createPolicy("policy", Policy.Operator.ANY, Policy.ViolationState.FAIL);
+        qm.createPolicyCondition(
+                policy,
+                PolicyCondition.Subject.EXPRESSION,
+                PolicyCondition.Operator.MATCHES,
+                """
+                component.is_dependency_of(v1.Component{name: "a"})
+                  && !component.is_dependency_of(v1.Component{name: "c"})
+                """,
+                PolicyViolation.Type.OPERATIONAL);
+
+        final var project = new Project();
+        project.setName("acme-app");
+        qm.persist(project);
+
+        // * -> a -> b
+        //      \-> c -> d
+        final Component a = createComponent(project, "a");
+        final Component b = createComponent(project, "b");
+        final Component c = createComponent(project, "c");
+        final Component d = createComponent(project, "d");
+        setDirectDependencies(project, a);
+        setDirectDependencies(a, b, c);
+        setDirectDependencies(c, d);
+
+        new CelPolicyEngine().evaluateProject(project.getUuid());
+
+        assertThat(qm.getAllPolicyViolations(a)).isEmpty();
+        assertThat(qm.getAllPolicyViolations(b)).hasSize(1);
+        assertThat(qm.getAllPolicyViolations(c)).hasSize(1);
+        assertThat(qm.getAllPolicyViolations(d)).isEmpty();
+    }
+
+    @Test
+    void testEvaluateProjectWithFuncComponentIsDependencyOfComponentDoesNotCrossProjects() throws Exception {
+        final var policy = qm.createPolicy("policy", Policy.Operator.ANY, Policy.ViolationState.FAIL);
+        qm.createPolicyCondition(
+                policy,
+                PolicyCondition.Subject.EXPRESSION,
+                PolicyCondition.Operator.MATCHES,
+                """
+                component.is_dependency_of(v1.Component{name: "a"})
+                """,
+                PolicyViolation.Type.OPERATIONAL);
+
+        final var projectA = new Project();
+        projectA.setName("acme-app-a");
+        qm.persist(projectA);
+        final Component aInProjectA = createComponent(projectA, "a");
+        final Component bInProjectA = createComponent(projectA, "b");
+        setDirectDependencies(projectA, aInProjectA);
+        setDirectDependencies(aInProjectA, bInProjectA);
+
+        // b is a direct dependency of project B and of a in project A,
+        // but there is no a in project B.
+        final var projectB = new Project();
+        projectB.setName("acme-app-b");
+        qm.persist(projectB);
+        final Component bInProjectB = createComponent(projectB, "b");
+        setDirectDependencies(projectB, bInProjectB);
+
+        final var policyEngine = new CelPolicyEngine();
+        policyEngine.evaluateProject(projectA.getUuid());
+        policyEngine.evaluateProject(projectB.getUuid());
+
+        assertThat(qm.getAllPolicyViolations(bInProjectA)).hasSize(1);
+        assertThat(qm.getAllPolicyViolations(bInProjectB)).isEmpty();
+    }
+
+    @Test
+    void testEvaluateProjectWithFuncComponentIsDependencyOfComponentWithVersRangeAndInvalidVersion() throws Exception {
+        final var policy = qm.createPolicy("policy", Policy.Operator.ANY, Policy.ViolationState.FAIL);
+        qm.createPolicyCondition(
+                policy,
+                PolicyCondition.Subject.EXPRESSION,
+                PolicyCondition.Operator.MATCHES,
+                """
+                component.is_dependency_of(v1.Component{name: "a", version: "vers:pypi/>=1"})
+                """,
+                PolicyViolation.Type.OPERATIONAL);
+
+        final var project = new Project();
+        project.setName("acme-app");
+        qm.persist(project);
+
+        // * -> a@1.5 -> b
+        // * -> a@"not a version" -> c
+        final Component validA = createComponent(project, "a");
+        validA.setVersion("1.5");
+        final Component invalidA = createComponent(project, "a");
+        invalidA.setVersion("not a version");
+        final Component b = createComponent(project, "b");
+        final Component c = createComponent(project, "c");
+        setDirectDependencies(project, validA, invalidA);
+        setDirectDependencies(validA, b);
+        setDirectDependencies(invalidA, c);
+
+        new CelPolicyEngine().evaluateProject(project.getUuid());
+
+        assertThat(qm.getAllPolicyViolations(b)).hasSize(1);
+        assertThat(qm.getAllPolicyViolations(c)).isEmpty();
+        assertThat(qm.getAllPolicyViolations(validA)).isEmpty();
+        assertThat(qm.getAllPolicyViolations(invalidA)).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "component.is_dependency_of(v1.Component{name: \"a\"})",
+                "component.is_dependency_of(v1.Component{name: \"a\", version: \"vers:generic/>=1|<2\"})"
+            })
+    void testEvaluateProjectWithFuncComponentIsDependencyOfQueryCountIsIndependentOfComponentCount(
+            final String expression) throws Throwable {
+        final var policy = qm.createPolicy("policy", Policy.Operator.ANY, Policy.ViolationState.FAIL);
+        qm.createPolicyCondition(
+                policy,
+                PolicyCondition.Subject.EXPRESSION,
+                PolicyCondition.Operator.MATCHES,
+                expression,
+                PolicyViolation.Type.OPERATIONAL);
+
+        final var project = new Project();
+        project.setName("acme-app");
+        qm.persist(project);
+
+        final Component a = createComponent(project, "a");
+        a.setVersion("1.5");
+        setDirectDependencies(project, a);
+        Component previous = a;
+        for (int i = 0; i < 10; i++) {
+            final Component next = createComponent(project, "node-" + i);
+            setDirectDependencies(previous, next);
+            previous = next;
+        }
+
+        final long queryCount = countQueries(
+                "CelPolicyFunctions#isDependencyOf", () -> new CelPolicyEngine().evaluateProject(project.getUuid()));
+
+        assertThat(qm.getAllPolicyViolations(project)).hasSize(10);
+        assertThat(queryCount).isLessThanOrEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "project.depends_on(v1.Component{name: \"a\"})",
+                "project.depends_on(v1.Component{name: \"a\", version: \"vers:generic/>=1|<2\"})"
+            })
+    void testEvaluateProjectWithFuncProjectDependsOnQueryCountIsIndependentOfComponentCount(final String expression)
+            throws Throwable {
+        final var policy = qm.createPolicy("policy", Policy.Operator.ANY, Policy.ViolationState.FAIL);
+        qm.createPolicyCondition(
+                policy,
+                PolicyCondition.Subject.EXPRESSION,
+                PolicyCondition.Operator.MATCHES,
+                expression,
+                PolicyViolation.Type.OPERATIONAL);
+
+        final var project = new Project();
+        project.setName("acme-app");
+        qm.persist(project);
+
+        final Component a = createComponent(project, "a");
+        a.setVersion("1.5");
+        qm.persist(a);
+        for (int i = 0; i < 10; i++) {
+            createComponent(project, "node-" + i);
+        }
+
+        final long queryCount = countQueries(
+                "CelPolicyFunctions#dependsOn", () -> new CelPolicyEngine().evaluateProject(project.getUuid()));
+
+        assertThat(qm.getAllPolicyViolations(project)).hasSize(11);
+        assertThat(queryCount).isEqualTo(1);
+    }
+
+    @Test
+    void testEvaluateProjectWithFuncProjectDependsOnComponentWithoutMatch() throws Exception {
+        final var policy = qm.createPolicy("policy", Policy.Operator.ANY, Policy.ViolationState.FAIL);
+        qm.createPolicyCondition(
+                policy,
+                PolicyCondition.Subject.EXPRESSION,
+                PolicyCondition.Operator.MATCHES,
+                """
+                project.depends_on(v1.Component{name: "a"})
+                  || project.depends_on(v1.Component{name: "b", version: "vers:generic/>=2"})
+                """,
+                PolicyViolation.Type.OPERATIONAL);
+
+        final var project = new Project();
+        project.setName("acme-app");
+        qm.persist(project);
+
+        final Component b = createComponent(project, "b");
+        b.setVersion("1.0");
+        qm.persist(b);
+        setDirectDependencies(project, b);
+
+        new CelPolicyEngine().evaluateProject(project.getUuid());
+
+        assertThat(qm.getAllPolicyViolations(project)).isEmpty();
+    }
+
+    private Component createComponent(final Project project, final String name) {
+        final var component = new Component();
+        component.setProject(project);
+        component.setName(name);
+        return qm.persist(component);
+    }
+
+    private void setDirectDependencies(final Project project, final Component... dependencies) {
+        project.setDirectDependencies(toDirectDependenciesJson(dependencies));
+        qm.persist(project);
+    }
+
+    private void setDirectDependencies(final Component component, final Component... dependencies) {
+        component.setDirectDependencies(toDirectDependenciesJson(dependencies));
+        qm.persist(component);
+    }
+
+    private static String toDirectDependenciesJson(final Component... dependencies) {
+        return Arrays.stream(dependencies)
+                .map(dependency -> new ComponentIdentity(dependency).toJSON().toString())
+                .collect(Collectors.joining(", ", "[", "]"));
+    }
+
+    private static long countQueries(final String queryNamePrefix, final Executable executable) throws Throwable {
+        final var meterRegistry = new SimpleMeterRegistry();
+        Metrics.globalRegistry.add(meterRegistry);
+        try {
+            executable.execute();
+        } finally {
+            Metrics.globalRegistry.remove(meterRegistry);
+        }
+
+        return meterRegistry.find("jdbi.query.latency").timers().stream()
+                .filter(timer -> timer.getId().getTag("query").startsWith(queryNamePrefix))
+                .mapToLong(Timer::count)
+                .sum();
     }
 
     @Test
