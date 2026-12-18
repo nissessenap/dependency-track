@@ -25,8 +25,13 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.DockerImageName;
 
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.HashMap;
 import java.util.Map;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
 
 @Testcontainers
@@ -50,5 +55,35 @@ class MigrationTest {
 
         // Re-running must be a no-op (idempotent).
         assertThatNoException().isThrownBy(executor::execute);
+    }
+
+    @Test
+    void shouldDisableJitForMetricsUpdateProcedures() throws Exception {
+        final var dataSource = new PGSimpleDataSource();
+        dataSource.setUrl(postgresContainer.getJdbcUrl());
+        dataSource.setUser(postgresContainer.getUsername());
+        dataSource.setPassword(postgresContainer.getPassword());
+
+        new MigrationExecutor(dataSource).execute();
+
+        final var configByProcedure = new HashMap<String, String>();
+        try (final Connection connection = dataSource.getConnection();
+                final Statement statement = connection.createStatement();
+                final ResultSet rs = statement.executeQuery("""
+                     SELECT "proname"
+                          , ARRAY_TO_STRING("proconfig", ',')
+                       FROM "pg_proc"
+                      WHERE "proname" IN ('UPDATE_PROJECT_METRICS', 'UPDATE_COMPONENT_METRICS')
+                     """)) {
+            while (rs.next()) {
+                configByProcedure.put(rs.getString(1), rs.getString(2));
+            }
+        }
+
+        // JIT compilation of the metrics queries takes longer than executing them.
+        assertThat(configByProcedure)
+                .containsOnly(
+                        Map.entry("UPDATE_PROJECT_METRICS", "jit=off"),
+                        Map.entry("UPDATE_COMPONENT_METRICS", "jit=off"));
     }
 }
