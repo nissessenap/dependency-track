@@ -79,6 +79,10 @@ public enum CelPolicyType {
 
         // NB: The bindings extension is a compile-time macro and has no runtime part.
         this.runtime = CelRuntimeFactory.standardCelRuntimeBuilder()
+                .setOptions(CelPolicyMatchesFunction.OPTIONS)
+                .setStandardEnvironmentEnabled(false)
+                .setStandardFunctions(CelPolicyMatchesFunction.STANDARD_FUNCTIONS)
+                .addFunctionBindings(CelPolicyMatchesFunction.BINDINGS)
                 .addLibraries(CelExtensions.strings(), library)
                 .addMessageTypes(messageTypes())
                 .build();
