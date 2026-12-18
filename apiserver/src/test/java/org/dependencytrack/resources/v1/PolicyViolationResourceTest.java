@@ -29,10 +29,13 @@ import org.dependencytrack.model.PolicyCondition;
 import org.dependencytrack.model.PolicyViolation;
 import org.dependencytrack.model.Project;
 import org.dependencytrack.model.ViolationAnalysis;
+import org.dependencytrack.model.ViolationAnalysisComment;
 import org.dependencytrack.model.ViolationAnalysisState;
 import org.glassfish.jersey.server.ResourceConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import jakarta.json.JsonArray;
 import jakarta.json.JsonObject;
@@ -41,10 +44,17 @@ import jakarta.ws.rs.core.Response;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 import static net.javacrumbs.jsonunit.assertj.JsonAssertions.assertThatJson;
+import static net.javacrumbs.jsonunit.core.Option.IGNORING_EXTRA_FIELDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.dependencytrack.persistence.jdbi.JdbiFactory.useJdbiHandle;
 
 public class PolicyViolationResourceTest extends ResourceTest {
 
@@ -837,5 +847,267 @@ public class PolicyViolationResourceTest extends ResourceTest {
         assertThat(jsonArrayD).hasSize(1);
         assertThat(jsonArrayD.getJsonObject(0).getString("uuid"))
                 .isEqualTo(violationD.getUuid().toString());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"portfolio", "project", "component"})
+    void getViolationsShouldIncludeAnalysisWithComments(final String endpoint) {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+
+        var component = new Component();
+        component.setProject(project);
+        component.setName("acme-lib");
+        component.setVersion("1.0");
+        component = qm.createComponent(component, false);
+
+        final Policy policy = qm.createPolicy("policy", Policy.Operator.ANY, Policy.ViolationState.FAIL);
+        final var violations = new ArrayList<PolicyViolation>();
+        for (int i = 0; i < 3; i++) {
+            final PolicyCondition condition = qm.createPolicyCondition(
+                    policy, PolicyCondition.Subject.VERSION, PolicyCondition.Operator.NUMERIC_EQUAL, "1." + i);
+            var violation = new PolicyViolation();
+            violation.setType(PolicyViolation.Type.OPERATIONAL);
+            violation.setComponent(component);
+            violation.setPolicyCondition(condition);
+            violation.setTimestamp(new Date(3000 - i * 1000L));
+            violations.add(qm.persist(violation));
+        }
+
+        var analysisWithComments = new ViolationAnalysis();
+        analysisWithComments.setComponent(component);
+        analysisWithComments.setPolicyViolation(violations.get(0));
+        analysisWithComments.setViolationAnalysisState(ViolationAnalysisState.REJECTED);
+        analysisWithComments.setSuppressed(true);
+        analysisWithComments = qm.persist(analysisWithComments);
+
+        final var laterComment = new ViolationAnalysisComment();
+        laterComment.setViolationAnalysis(analysisWithComments);
+        laterComment.setComment("second");
+        laterComment.setCommenter("Jane Doe");
+        laterComment.setTimestamp(new Date(2000));
+        qm.persist(laterComment);
+
+        final var earlierComment = new ViolationAnalysisComment();
+        earlierComment.setViolationAnalysis(analysisWithComments);
+        earlierComment.setComment("first");
+        earlierComment.setTimestamp(new Date(1000));
+        qm.persist(earlierComment);
+
+        final var analysisWithoutComments = new ViolationAnalysis();
+        analysisWithoutComments.setComponent(component);
+        analysisWithoutComments.setPolicyViolation(violations.get(1));
+        analysisWithoutComments.setViolationAnalysisState(ViolationAnalysisState.APPROVED);
+        qm.persist(analysisWithoutComments);
+
+        final String path =
+                switch (endpoint) {
+                    case "portfolio" -> "";
+                    case "project" -> "/project/" + project.getUuid();
+                    case "component" -> "/component/" + component.getUuid();
+                    default -> throw new IllegalArgumentException(endpoint);
+                };
+        final Response response = jersey.target(V1_POLICY_VIOLATION + path)
+                .queryParam("suppressed", true)
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(response.getHeaderString(TOTAL_COUNT_HEADER)).isEqualTo("3");
+
+        final String responseJson = getPlainTextBody(response);
+        assertThatJson(responseJson)
+                .when(IGNORING_EXTRA_FIELDS)
+                .isEqualTo(
+                        /* language=JSON */ """
+                        [
+                          {
+                            "uuid": "%s",
+                            "analysis": {
+                              "analysisState": "REJECTED",
+                              "analysisComments": [
+                                {
+                                  "timestamp": 1000,
+                                  "comment": "first"
+                                },
+                                {
+                                  "timestamp": 2000,
+                                  "comment": "second",
+                                  "commenter": "Jane Doe"
+                                }
+                              ],
+                              "isSuppressed": true
+                            }
+                          },
+                          {
+                            "uuid": "%s",
+                            "analysis": {
+                              "analysisState": "APPROVED",
+                              "analysisComments": [],
+                              "isSuppressed": false
+                            }
+                          },
+                          {
+                            "uuid": "%s"
+                          }
+                        ]
+                        """.formatted(
+                                        violations.get(0).getUuid(),
+                                        violations.get(1).getUuid(),
+                                        violations.get(2).getUuid()));
+        assertThatJson(responseJson).inPath("$[2]").isObject().doesNotContainKey("analysis");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"portfolio", "project", "component"})
+    void getViolationsShouldNotQueryAnalysesPerViolation(final String endpoint) {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+        final Policy policy = qm.createPolicy("policy", Policy.Operator.ANY, Policy.ViolationState.FAIL);
+        final Component sharedComponent = endpoint.equals("component") ? createComponent(project, "acme-lib") : null;
+
+        final String path =
+                switch (endpoint) {
+                    case "portfolio" -> "";
+                    case "project" -> "/project/" + project.getUuid();
+                    case "component" -> "/component/" + sharedComponent.getUuid();
+                    default -> throw new IllegalArgumentException(endpoint);
+                };
+
+        createViolationWithAnalysis(project, policy, sharedComponent, 0);
+        final int statementsForOneViolation = countAnalysisStatementsOfRequest(path, 1);
+
+        for (int i = 1; i < 5; i++) {
+            createViolationWithAnalysis(project, policy, sharedComponent, i);
+        }
+        final int statementsForFiveViolations = countAnalysisStatementsOfRequest(path, 5);
+
+        assertThat(statementsForOneViolation).isPositive();
+        assertThat(statementsForFiveViolations).isEqualTo(statementsForOneViolation);
+    }
+
+    private Component createComponent(final Project project, final String name) {
+        final var component = new Component();
+        component.setProject(project);
+        component.setName(name);
+        component.setVersion("1.0");
+        return qm.createComponent(component, false);
+    }
+
+    private void createViolationWithAnalysis(
+            final Project project, final Policy policy, final Component sharedComponent, final int i) {
+        var violation = new PolicyViolation();
+        violation.setType(PolicyViolation.Type.OPERATIONAL);
+        violation.setComponent(sharedComponent != null ? sharedComponent : createComponent(project, "acme-lib-" + i));
+        violation.setPolicyCondition(qm.createPolicyCondition(
+                policy, PolicyCondition.Subject.VERSION, PolicyCondition.Operator.NUMERIC_EQUAL, "1." + i));
+        violation.setTimestamp(new Date());
+        violation = qm.persist(violation);
+
+        var analysis = new ViolationAnalysis();
+        analysis.setComponent(violation.getComponent());
+        analysis.setPolicyViolation(violation);
+        analysis.setViolationAnalysisState(ViolationAnalysisState.APPROVED);
+        analysis = qm.persist(analysis);
+
+        final var comment = new ViolationAnalysisComment();
+        comment.setViolationAnalysis(analysis);
+        comment.setComment("comment");
+        comment.setTimestamp(new Date());
+        qm.persist(comment);
+    }
+
+    private int countAnalysisStatementsOfRequest(final String path, final int expectedViolations) {
+        final var statementCount = new AtomicInteger();
+        final var handler = new Handler() {
+            @Override
+            public void publish(final LogRecord logRecord) {
+                if (logRecord.getMessage().contains("\"VIOLATIONANALYSIS")) {
+                    statementCount.incrementAndGet();
+                }
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        final Logger sqlLogger = Logger.getLogger("DataNucleus.Datastore.Native");
+        final Level previousLevel = sqlLogger.getLevel();
+        sqlLogger.setLevel(Level.FINE);
+        sqlLogger.addHandler(handler);
+        try {
+            final Response response = jersey.target(V1_POLICY_VIOLATION + path)
+                    .request()
+                    .header(X_API_KEY, apiKey)
+                    .get();
+            assertThat(response.getStatus()).isEqualTo(200);
+            assertThat(parseJsonArray(response).getValuesAs(JsonObject.class))
+                    .hasSize(expectedViolations)
+                    .allSatisfy(violation -> assertThat(
+                                    violation.getJsonObject("analysis").getJsonArray("analysisComments"))
+                            .hasSize(1));
+        } finally {
+            sqlLogger.removeHandler(handler);
+            sqlLogger.setLevel(previousLevel);
+        }
+        return statementCount.get();
+    }
+
+    @Test
+    void getViolationsByProjectShouldIncludeCommentsOfAllAnalysesOnLargePage() {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+        final Policy policy = qm.createPolicy("policy", Policy.Operator.ALL, Policy.ViolationState.FAIL);
+        final PolicyCondition condition = qm.createPolicyCondition(
+                policy, PolicyCondition.Subject.VERSION, PolicyCondition.Operator.NUMERIC_EQUAL, "1.0");
+
+        final int violationCount = 1001;
+        useJdbiHandle(handle -> handle.createUpdate(/* language=SQL */ """
+                        WITH components AS (
+                          INSERT INTO "COMPONENT" ("NAME", "PROJECT_ID", "UUID")
+                          SELECT 'acme-lib-' || i, :projectId, GEN_RANDOM_UUID()
+                            FROM GENERATE_SERIES(1, :violationCount) AS i
+                          RETURNING "ID"
+                        ),
+                        violations AS (
+                          INSERT INTO "POLICYVIOLATION" ("COMPONENT_ID", "POLICYCONDITION_ID", "PROJECT_ID", "TIMESTAMP", "TYPE", "UUID")
+                          SELECT "ID", :conditionId, :projectId, NOW(), 'OPERATIONAL', GEN_RANDOM_UUID()
+                            FROM components
+                          RETURNING "ID", "COMPONENT_ID"
+                        ),
+                        analyses AS (
+                          INSERT INTO "VIOLATIONANALYSIS" ("STATE", "COMPONENT_ID", "PROJECT_ID", "POLICYVIOLATION_ID", "SUPPRESSED")
+                          SELECT 'APPROVED', "COMPONENT_ID", :projectId, "ID", FALSE
+                            FROM violations
+                          RETURNING "ID"
+                        )
+                        INSERT INTO "VIOLATIONANALYSISCOMMENT" ("COMMENT", "TIMESTAMP", "VIOLATIONANALYSIS_ID")
+                        SELECT 'comment', NOW(), "ID"
+                          FROM analyses
+                        """)
+                .bind("projectId", project.getId())
+                .bind("conditionId", condition.getId())
+                .bind("violationCount", violationCount)
+                .execute());
+
+        final Response response = jersey.target(V1_POLICY_VIOLATION + "/project/" + project.getUuid())
+                .queryParam("pageNumber", 1)
+                .queryParam("pageSize", violationCount)
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(200);
+
+        final JsonArray jsonArray = parseJsonArray(response);
+        assertThat(jsonArray).hasSize(violationCount);
+        assertThat(jsonArray.getValuesAs(JsonObject.class))
+                .allSatisfy(violation -> assertThat(
+                                violation.getJsonObject("analysis").getJsonArray("analysisComments"))
+                        .hasSize(1));
     }
 }
