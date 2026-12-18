@@ -447,16 +447,18 @@ final class CelPolicyFunctions {
     }
 
     static boolean matchesVersionDistance(Component component, String comparator, VersionDistance value) {
+        // NB: Missing purl, unsupported repository type, and missing latest version are expected
+        // for many components, and this runs per component per evaluation. Log them at DEBUG only.
         try {
             if (!component.hasPurl()) {
-                LOGGER.warn("%s: Component does not have a purl; returning false"
-                        .formatted(VERSION_DISTANCE.functionName()));
+                LOGGER.debug("{}: Component does not have a purl; returning false", VERSION_DISTANCE.functionName());
                 return false;
             }
             try {
                 if (RepositoryType.resolve(new PackageURL(component.getPurl())) == RepositoryType.UNSUPPORTED) {
-                    LOGGER.warn("%s: Unsupported repository type for component; returning false"
-                            .formatted(VERSION_DISTANCE.functionName()));
+                    LOGGER.debug(
+                            "{}: Unsupported repository type for component; returning false",
+                            VERSION_DISTANCE.functionName());
                     return false;
                 }
             } catch (MalformedPackageURLException ex) {
@@ -465,8 +467,9 @@ final class CelPolicyFunctions {
                 return false;
             }
             if (!component.hasLatestVersion()) {
-                LOGGER.warn("%s: Component does not have latest version information; returning false"
-                        .formatted(VERSION_DISTANCE.functionName()));
+                LOGGER.debug(
+                        "{}: Component does not have latest version information; returning false",
+                        VERSION_DISTANCE.functionName());
                 return false;
             }
             return evaluateVersionDistance(component, comparator, value);
