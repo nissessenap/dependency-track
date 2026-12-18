@@ -23,6 +23,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.util.UUID;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class ComponentIdentityTest {
@@ -181,5 +183,51 @@ public class ComponentIdentityTest {
             assertThat(right).isNotEqualTo(left);
             assertThat(left.hashCode()).isNotEqualTo(right.hashCode());
         }
+    }
+
+    // Pins the exact JSON (field order, omitted empty values), because it is stored in
+    // directDependencies and compared across BOM uploads to avoid unnecessary updates.
+    @SuppressWarnings("unused")
+    private static Object[] toJSONParams() throws Exception {
+        final var component = new Component();
+        component.setPurl("pkg:maven/acme/foo@1.0?type=jar");
+        component.setCpe("cpe:2.3:a:acme:foo:1.0:*:*:*:*:*:*:*");
+        component.setSwidTagId("swid");
+        component.setGroup("acme");
+        component.setName("foo \"bar\"");
+        component.setVersion("1.0");
+        component.setUuid(UUID.fromString("8a6a1f2e-5b4e-4b0e-9c3c-6f1f5b0a9d11"));
+        component.setScope(Scope.OPTIONAL);
+
+        final var emptyStrings = new ComponentIdentity(null, "", "", "", "foo", "");
+
+        final var service = new ServiceComponent();
+        service.setGroup("acme");
+        service.setName("svc");
+        service.setVersion("2.0");
+        service.setUuid(UUID.fromString("0b7c2d34-0f5e-4d8e-8a8e-2b2f4f9c7e01"));
+
+        return new Object[] {
+            new Object[] {new ComponentIdentity(component), """
+                {"objectType":"COMPONENT","purl":"pkg:maven/acme/foo@1.0?type=jar",\
+                "purlCoordinates":"pkg:maven/acme/foo@1.0","cpe":"cpe:2.3:a:acme:foo:1.0:*:*:*:*:*:*:*",\
+                "swidTagId":"swid","group":"acme","name":"foo \\"bar\\"","version":"1.0",\
+                "uuid":"8a6a1f2e-5b4e-4b0e-9c3c-6f1f5b0a9d11","scope":"OPTIONAL"}"""},
+            new Object[] {new ComponentIdentity(component, /* excludeUuid */ true), """
+                {"objectType":"COMPONENT","purl":"pkg:maven/acme/foo@1.0?type=jar",\
+                "purlCoordinates":"pkg:maven/acme/foo@1.0","cpe":"cpe:2.3:a:acme:foo:1.0:*:*:*:*:*:*:*",\
+                "swidTagId":"swid","group":"acme","name":"foo \\"bar\\"","version":"1.0","scope":"OPTIONAL"}"""},
+            new Object[] {emptyStrings, """
+                {"objectType":"COMPONENT","name":"foo"}"""},
+            new Object[] {new ComponentIdentity(service), """
+                {"objectType":"SERVICE","group":"acme","name":"svc","version":"2.0",\
+                "uuid":"0b7c2d34-0f5e-4d8e-8a8e-2b2f4f9c7e01"}"""},
+        };
+    }
+
+    @ParameterizedTest
+    @MethodSource("toJSONParams")
+    public void testToJSON(final ComponentIdentity identity, final String expectedJson) {
+        assertThat(identity.toJSON()).hasToString(expectedJson);
     }
 }

@@ -20,13 +20,14 @@ package org.dependencytrack.model;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.annotation.JsonSerialize;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.github.packageurl.MalformedPackageURLException;
 import com.github.packageurl.PackageURL;
 import org.cyclonedx.model.Service;
-import org.dependencytrack.common.Mappers;
 import org.dependencytrack.resources.v1.serializers.CustomPackageURLSerializer;
 import org.dependencytrack.util.PurlUtil;
+import org.jspecify.annotations.Nullable;
 
 import java.util.Objects;
 import java.util.UUID;
@@ -203,7 +204,32 @@ public class ComponentIdentity {
                 objectType, purl, purlCoordinates, cpe, swidTagId, group, name, version, uuid, scopeForIdentity());
     }
 
+    /// Builds the JSON directly instead of via `ObjectMapper#valueToTree`, which is
+    /// comparatively expensive and was called once per dependency edge during BOM import.
+    /// The output must not change: it is stored as `directDependencies` and compared across
+    /// uploads. Properties are in declaration order, and empty values are omitted (`NON_EMPTY`).
     public ObjectNode toJSON() {
-        return Mappers.jsonMapper().valueToTree(this);
+        final ObjectNode json = JsonNodeFactory.instance.objectNode();
+        putIfNotEmpty(json, "objectType", objectType != null ? objectType.name() : null);
+        if (purl != null) {
+            json.put("purl", purl.canonicalize());
+        }
+        if (purlCoordinates != null) {
+            json.put("purlCoordinates", purlCoordinates.canonicalize());
+        }
+        putIfNotEmpty(json, "cpe", cpe);
+        putIfNotEmpty(json, "swidTagId", swidTagId);
+        putIfNotEmpty(json, "group", group);
+        putIfNotEmpty(json, "name", name);
+        putIfNotEmpty(json, "version", version);
+        putIfNotEmpty(json, "uuid", uuid != null ? uuid.toString() : null);
+        putIfNotEmpty(json, "scope", scope != null ? scope.name() : null);
+        return json;
+    }
+
+    private static void putIfNotEmpty(final ObjectNode json, final String field, final @Nullable String value) {
+        if (value != null && !value.isEmpty()) {
+            json.put(field, value);
+        }
     }
 }
