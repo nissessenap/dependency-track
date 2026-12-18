@@ -154,22 +154,7 @@ final class ComponentQueryManager extends QueryManager {
                         "A0"."UUID" AS "uuid",
                         "A0"."VERSION" AS "version",
                         "A0"."SCOPE" AS "scope",
-                        "B0"."INACTIVE_SINCE" AS "projectInactiveSince",
-                        "B0"."AUTHORS" AS "projectAuthors",
-                        "B0"."CLASSIFIER" AS "projectClassifier",
-                        "B0"."CPE" AS "projectCpe",
-                        "B0"."DESCRIPTION" AS "projectDescription",
-                        "B0"."DIRECT_DEPENDENCIES" AS "projectDirectDependencies",
-                        "B0"."EXTERNAL_REFERENCES" AS "projectExternalReferences",
-                        "B0"."GROUP" AS "projectGroup",
-                        "B0"."ID" AS "projectId",
-                        "B0"."LAST_BOM_IMPORTED" AS "lastBomImport",
-                        "B0"."LAST_BOM_IMPORTED_FORMAT" AS "lastBomImportFormat",
-                        "B0"."LAST_RISKSCORE" AS "projectLastInheritedRiskScore",
                         "B0"."NAME" AS "projectName",
-                        "B0"."PUBLISHER" AS "projectPublisher",
-                        "B0"."PURL" AS "projectPurl",
-                        "B0"."SWIDTAGID" AS "projectSwidTagId",
                         "B0"."UUID" AS "projectUuid",
                         "B0"."VERSION" AS "projectVersion",
                         "D0"."ISCUSTOMLICENSE" AS "isCustomLicense",
@@ -393,11 +378,8 @@ final class ComponentQueryManager extends QueryManager {
 
         for (Component component : result.getList(Component.class)) {
             component.getProject(); // Force loading of project
-            component.getProject().getGroup();
             component.getProject().getName();
             component.getProject().getVersion();
-            component.getProject().getSwidTagId();
-            component.getProject().getCpe();
             component.getProject().getUuid();
         }
         return result;

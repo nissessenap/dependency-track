@@ -20,9 +20,11 @@ package org.dependencytrack.resources.v1;
 
 import alpine.server.filters.ApiFilter;
 import alpine.server.filters.AuthFeature;
+import com.github.packageurl.PackageURL;
 import org.dependencytrack.JerseyTestExtension;
 import org.dependencytrack.ResourceTest;
 import org.dependencytrack.auth.Permissions;
+import org.dependencytrack.model.Classifier;
 import org.dependencytrack.model.Component;
 import org.dependencytrack.model.Policy;
 import org.dependencytrack.model.PolicyCondition;
@@ -40,6 +42,7 @@ import jakarta.ws.rs.core.Response;
 
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -102,6 +105,64 @@ public class PolicyViolationResourceTest extends ResourceTest {
                         .getJsonObject("policy")
                         .getString("violationState"))
                 .isEqualTo("FAIL");
+    }
+
+    @Test
+    void shouldEmbedOnlyProjectIdentityInViolationRows() throws Exception {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final var project = new Project();
+        project.setName("acme-app");
+        project.setVersion("1.2.3");
+        project.setDescription("description");
+        project.setClassifier(Classifier.APPLICATION);
+        project.setPurl(new PackageURL("pkg:maven/acme/acme-app@1.2.3"));
+        project.setDirectDependencies("[{\"uuid\":\"" + UUID.randomUUID() + "\"}]");
+        qm.createProject(project, List.of(qm.createTag("foo")), false);
+
+        var component = new Component();
+        component.setProject(project);
+        component.setName("acme-lib");
+        component.setVersion("1.0");
+        component = qm.createComponent(component, false);
+
+        final Policy policy = qm.createPolicy("policy", Policy.Operator.ALL, Policy.ViolationState.FAIL);
+        final PolicyCondition condition = qm.createPolicyCondition(
+                policy, PolicyCondition.Subject.VERSION, PolicyCondition.Operator.NUMERIC_EQUAL, "1.0");
+
+        final var violation = new PolicyViolation();
+        violation.setType(PolicyViolation.Type.OPERATIONAL);
+        violation.setComponent(component);
+        violation.setPolicyCondition(condition);
+        violation.setTimestamp(new Date());
+        qm.persist(violation);
+
+        final String expectedProject = /* language=JSON */ """
+                {
+                  "uuid": "%s",
+                  "name": "acme-app",
+                  "version": "1.2.3"
+                }
+                """.formatted(project.getUuid());
+
+        for (final String path : List.of(
+                V1_POLICY_VIOLATION,
+                V1_POLICY_VIOLATION + "/project/" + project.getUuid(),
+                V1_POLICY_VIOLATION + "/component/" + component.getUuid())) {
+            final Response response =
+                    jersey.target(path).request().header(X_API_KEY, apiKey).get();
+            assertThat(response.getStatus()).as(path).isEqualTo(200);
+
+            final JsonArray jsonArray = parseJsonArray(response);
+            assertThat(jsonArray).as(path).hasSize(1);
+            final JsonObject row = jsonArray.getJsonObject(0);
+            assertThatJson(row.getJsonObject("project").toString()).as(path).isEqualTo(expectedProject);
+            assertThatJson(row.getJsonObject("component")
+                            .getJsonObject("project")
+                            .toString())
+                    .as(path)
+                    .isEqualTo(expectedProject);
+        }
     }
 
     @Test

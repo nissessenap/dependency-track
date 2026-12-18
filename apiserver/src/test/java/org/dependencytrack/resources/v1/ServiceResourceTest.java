@@ -25,6 +25,7 @@ import org.dependencytrack.ResourceTest;
 import org.dependencytrack.auth.Permissions;
 import org.dependencytrack.model.Project;
 import org.dependencytrack.model.ProjectCollectionLogic;
+import org.dependencytrack.model.ServiceComponent;
 import org.glassfish.jersey.server.ResourceConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -34,6 +35,7 @@ import jakarta.ws.rs.core.Response;
 
 import java.util.List;
 
+import static net.javacrumbs.jsonunit.assertj.JsonAssertions.assertThatJson;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class ServiceResourceTest extends ResourceTest {
@@ -61,5 +63,37 @@ class ServiceResourceTest extends ResourceTest {
                         """));
         assertThat(response.getStatus()).isEqualTo(400);
         assertThat(getPlainTextBody(response)).isEqualTo("A collection project cannot contain services.");
+    }
+
+    @Test
+    void shouldEmbedOnlyProjectIdentityInServiceRows() {
+        initializeWithPermissions(Permissions.VIEW_PORTFOLIO);
+
+        final var project = new Project();
+        project.setName("acme-app");
+        project.setVersion("1.2.3");
+        project.setDescription("description");
+        project.setDirectDependencies("[]");
+        qm.createProject(project, List.of(), false);
+
+        final var service = new ServiceComponent();
+        service.setProject(project);
+        service.setName("acme-service");
+        qm.persist(service);
+
+        final Response response = jersey.target("/v1/service/project/" + project.getUuid())
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThatJson(getPlainTextBody(response))
+                .inPath("$[0].project")
+                .isEqualTo(/* language=JSON */ """
+                {
+                  "uuid": "%s",
+                  "name": "acme-app",
+                  "version": "1.2.3"
+                }
+                """.formatted(project.getUuid()));
     }
 }

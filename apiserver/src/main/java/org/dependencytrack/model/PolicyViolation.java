@@ -22,6 +22,7 @@ import alpine.common.validation.RegexSequence;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonIncludeProperties;
 import io.swagger.v3.oas.annotations.media.Schema;
 
 import jakarta.validation.constraints.NotNull;
@@ -78,6 +79,7 @@ public class PolicyViolation implements Serializable {
             deferred = "true")
     @Column(name = "PROJECT_ID", allowsNull = "false")
     @Index(name = "POLICYVIOLATION_PROJECT_IDX")
+    @JsonIncludeProperties({"uuid", "name", "version"})
     private Project project;
 
     @Persistent(defaultFetchGroup = "true")

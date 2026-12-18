@@ -93,7 +93,7 @@ public class ComponentResourceTest extends ResourceTest {
     @Test
     public void getComponentByUuidTest() {
         initializeWithPermissions(Permissions.VIEW_PORTFOLIO);
-        Project project = qm.createProject("Acme Application", null, null, null, null, null, null, false);
+        Project project = qm.createProject("Acme Application", null, "1.0", null, null, null, null, false);
         Component component = new Component();
         component.setProject(project);
         component.setName("ABC");
@@ -107,6 +107,14 @@ public class ComponentResourceTest extends ResourceTest {
         JsonObject json = parseJsonObject(response);
         Assertions.assertNotNull(json);
         Assertions.assertEquals("ABC", json.getString("name"));
+        assertThatJson(json.getJsonObject("project").toString())
+                .isEqualTo(/* language=JSON */ """
+                {
+                  "uuid": "%s",
+                  "name": "Acme Application",
+                  "version": "1.0"
+                }
+                """.formatted(project.getUuid()));
     }
 
     @Test
@@ -1736,11 +1744,9 @@ public class ComponentResourceTest extends ResourceTest {
                           "version": "0.0",
                           "purl": "pkg:maven/component-group/component-name-0@0.0",
                           "project": {
-                            "name": "Acme Application",
-                            "directDependencies": "${json-unit.any-string}",
                             "uuid": "${json-unit.matches:projectUuid}",
-                            "isLatest": false,
-                            "active": true
+                            "name": "Acme Application",
+                            "version": "1.0"
                           },
                           "uuid": "${json-unit.any-string}",
                           "repositoryMeta": {
@@ -1909,7 +1915,7 @@ public class ComponentResourceTest extends ResourceTest {
     }
 
     private Project prepareProject() throws Exception {
-        final Project project = qm.createProject("Acme Application", null, null, null, null, null, null, false);
+        final Project project = qm.createProject("Acme Application", null, "1.0", null, null, null, null, false);
         final List<String> directDependencies = new ArrayList<>();
         final List<PackageMetadata> packageMetadataList = new ArrayList<>();
         final List<PackageArtifactMetadata> artifactMetadataList = new ArrayList<>();

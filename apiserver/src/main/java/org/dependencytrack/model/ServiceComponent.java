@@ -23,6 +23,7 @@ import alpine.server.json.TrimmedStringArrayDeserializer;
 import alpine.server.json.TrimmedStringDeserializer;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonIncludeProperties;
 import com.fasterxml.jackson.annotation.JsonView;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 
@@ -198,6 +199,7 @@ public class ServiceComponent implements Serializable {
             deferred = "true")
     @Column(name = "PROJECT_ID", allowsNull = "false")
     @NotNull
+    @JsonIncludeProperties({"uuid", "name", "version"})
     private Project project;
 
     /**
