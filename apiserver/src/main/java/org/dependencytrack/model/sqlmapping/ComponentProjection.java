@@ -26,7 +26,6 @@ import org.dependencytrack.model.Project;
 import org.dependencytrack.model.Scope;
 import org.dependencytrack.persistence.converter.OrganizationalContactsJsonConverter;
 
-import java.util.Date;
 import java.util.UUID;
 
 public class ComponentProjection {
@@ -109,41 +108,11 @@ public class ComponentProjection {
 
     public String licenseExpression;
 
-    public Long projectId;
-
     public String projectUuid;
-
-    public String projectGroup;
 
     public String projectName;
 
     public String projectVersion;
-
-    public String projectClassifier;
-
-    public Date projectInactiveSince;
-
-    public String projectAuthors;
-
-    public String projectCpe;
-
-    public String projectDescription;
-
-    public String projectPurl;
-
-    public String projectSwidTagId;
-
-    public Date lastBomImport;
-
-    public String lastBomImportFormat;
-
-    public Double projectLastInheritedRiskScore;
-
-    public String projectDirectDependencies;
-
-    public byte[] projectExternalReferences;
-
-    public String projectPublisher;
 
     public String licenseUuid;
 
@@ -212,32 +181,6 @@ public class ComponentProjection {
         componentPersistent.setStreebog_512(result.streebog_512);
 
         var project = new Project();
-        if (result.projectId != null) {
-            project.setId(result.projectId);
-        }
-        if (result.projectAuthors != null) {
-            final var converter = new OrganizationalContactsJsonConverter();
-            project.setAuthors(converter.convertToAttribute(result.projectAuthors));
-        }
-        if (result.projectInactiveSince != null) {
-            project.setInactiveSince(result.projectInactiveSince);
-        }
-        project.setDescription(result.projectDescription);
-        project.setCpe(result.projectCpe);
-        project.setPurl(result.projectPurl);
-        project.setSwidTagId(result.projectSwidTagId);
-        project.setPublisher(result.projectPublisher);
-        if (result.projectExternalReferences != null) {
-            project.setExternalReferences(SerializationUtils.deserialize(result.projectExternalReferences));
-        }
-        project.setLastInheritedRiskScore(result.projectLastInheritedRiskScore);
-        if (result.projectClassifier != null) {
-            project.setClassifier(Classifier.valueOf(result.projectClassifier));
-        }
-        project.setDirectDependencies(result.projectDirectDependencies);
-        project.setLastBomImport(result.lastBomImport);
-        project.setLastBomImportFormat(result.lastBomImportFormat);
-        project.setGroup(result.projectGroup);
         project.setName(result.projectName);
         if (result.projectUuid != null) {
             project.setUuid(UUID.fromString(result.projectUuid));
