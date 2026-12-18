@@ -29,7 +29,6 @@ import com.fasterxml.jackson.annotation.JsonSetter;
 import com.fasterxml.jackson.annotation.JsonView;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.fasterxml.jackson.databind.annotation.JsonSerialize;
-import com.github.packageurl.MalformedPackageURLException;
 import com.github.packageurl.PackageURL;
 import io.swagger.v3.oas.annotations.media.Schema;
 import org.dependencytrack.metrics.ProjectMetrics;
@@ -372,6 +371,8 @@ public class Project implements Serializable {
 
     private transient String author;
 
+    private transient ParsedPurl parsedPurl;
+
     public long getId() {
         return id;
     }
@@ -462,11 +463,9 @@ public class Project implements Serializable {
 
     @JsonSerialize(using = CustomPackageURLSerializer.class)
     public PackageURL getPurl() {
-        try {
-            return new PackageURL(purl);
-        } catch (MalformedPackageURLException e) {
-            return null;
-        }
+        final ParsedPurl parsed = ParsedPurl.of(purl, parsedPurl);
+        parsedPurl = parsed;
+        return parsed.purl();
     }
 
     public void setPurl(PackageURL purl) {

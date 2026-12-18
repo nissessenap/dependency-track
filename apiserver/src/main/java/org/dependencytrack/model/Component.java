@@ -505,6 +505,8 @@ public class Component implements Serializable {
     //  This is only relevant when listing components.
     private transient Long occurrenceCount;
 
+    private transient ParsedPurl parsedPurl;
+
     public Component() {}
 
     public Component(final long id) {
@@ -721,14 +723,9 @@ public class Component implements Serializable {
 
     @JsonSerialize(using = CustomPackageURLSerializer.class)
     public PackageURL getPurl() {
-        if (purl == null) {
-            return null;
-        }
-        try {
-            return new PackageURL(purl);
-        } catch (MalformedPackageURLException e) {
-            return null;
-        }
+        final ParsedPurl parsed = ParsedPurl.of(purl, parsedPurl);
+        parsedPurl = parsed;
+        return parsed.purl();
     }
 
     @JdbiProperty(map = false)

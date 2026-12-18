@@ -33,6 +33,7 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThatExceptionOfType;
+import static org.dependencytrack.persistence.jdbi.JdbiFactory.useJdbiHandle;
 
 public class ComponentTest extends PersistenceCapableTest {
 
@@ -154,6 +155,51 @@ public class ComponentTest extends PersistenceCapableTest {
                 .build();
         component.setPurl(purl);
         Assertions.assertEquals(purl.toString(), component.getPurl().toString());
+    }
+
+    @Test
+    public void getPurlShouldParseOnlyOnceAndFollowChanges() throws Exception {
+        final var component = new Component();
+        assertThat(component.getPurl()).isNull();
+
+        component.setPurl("pkg:maven/acme/product@1.0");
+        final PackageURL first = component.getPurl();
+        assertThat(first).hasToString("pkg:maven/acme/product@1.0");
+        assertThat(component.getPurl()).isSameAs(first);
+
+        component.setPurl("pkg:maven/acme/product@2.0");
+        assertThat(component.getPurl()).hasToString("pkg:maven/acme/product@2.0");
+
+        component.setPurl(new PackageURL("pkg:npm/foo@3.0"));
+        assertThat(component.getPurl()).hasToString("pkg:npm/foo@3.0");
+
+        component.setPurl("not a purl");
+        assertThat(component.getPurl()).isNull();
+
+        component.setPurl((String) null);
+        assertThat(component.getPurl()).isNull();
+    }
+
+    @Test
+    public void getPurlShouldFollowValueReloadedFromDatastore() {
+        final var project = new Project();
+        project.setName("project");
+        qm.persist(project);
+
+        final var component = new Component();
+        component.setProject(project);
+        component.setName("component");
+        component.setPurl("pkg:maven/acme/product@1.0");
+        qm.persist(component);
+        assertThat(component.getPurl()).hasToString("pkg:maven/acme/product@1.0");
+
+        useJdbiHandle(
+                handle -> handle.createUpdate("""
+                        UPDATE "COMPONENT" SET "PURL" = 'pkg:maven/acme/product@2.0' WHERE "ID" = :id
+                        """).bind("id", component.getId()).execute());
+        qm.getPersistenceManager().refresh(component);
+
+        assertThat(component.getPurl()).hasToString("pkg:maven/acme/product@2.0");
     }
 
     @Test

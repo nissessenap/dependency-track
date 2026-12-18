@@ -18,12 +18,14 @@
  */
 package org.dependencytrack.model;
 
+import com.github.packageurl.PackageURL;
 import org.dependencytrack.PersistenceCapableTest;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import javax.jdo.JDOObjectNotFoundException;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThatExceptionOfType;
 
 public class ProjectTest extends PersistenceCapableTest {
@@ -74,5 +76,28 @@ public class ProjectTest extends PersistenceCapableTest {
                 .isThrownBy(() -> qm.getObjectById(Project.class, parentProject.getId()));
         assertThatExceptionOfType(JDOObjectNotFoundException.class)
                 .isThrownBy(() -> qm.getObjectById(Project.class, childProject.getId()));
+    }
+
+    @Test
+    public void getPurlShouldParseOnlyOnceAndFollowChanges() throws Exception {
+        final var project = new Project();
+        assertThat(project.getPurl()).isNull();
+
+        project.setPurl("pkg:maven/acme/product@1.0");
+        final PackageURL first = project.getPurl();
+        assertThat(first).hasToString("pkg:maven/acme/product@1.0");
+        assertThat(project.getPurl()).isSameAs(first);
+
+        project.setPurl("pkg:maven/acme/product@2.0");
+        assertThat(project.getPurl()).hasToString("pkg:maven/acme/product@2.0");
+
+        project.setPurl(new PackageURL("pkg:npm/foo@3.0"));
+        assertThat(project.getPurl()).hasToString("pkg:npm/foo@3.0");
+
+        project.setPurl("not a purl");
+        assertThat(project.getPurl()).isNull();
+
+        project.setPurl((String) null);
+        assertThat(project.getPurl()).isNull();
     }
 }
