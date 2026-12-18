@@ -42,12 +42,16 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
+import java.util.stream.Gatherers;
 
 import static org.dependencytrack.util.PersistenceUtil.assertPersistent;
 import static org.dependencytrack.util.PersistenceUtil.assertPersistentAll;
 
 final class PolicyQueryManager extends QueryManager {
+
+    private static final int ANALYSIS_COMMENTS_BATCH_SIZE = 1000;
 
     /**
      * Constructs a new QueryManager.
@@ -257,9 +261,8 @@ final class PolicyQueryManager extends QueryManager {
             violation
                     .getComponent()
                     .getResolvedLicense(); // force resolved license to ne included since its not the default
-            violation.setAnalysis(getViolationAnalysis(
-                    violation.getComponent(), violation)); // Include the violation analysis by default
         }
+        loadAnalysisComments(result.getList(PolicyViolation.class));
         return result;
     }
 
@@ -286,9 +289,8 @@ final class PolicyQueryManager extends QueryManager {
             violation
                     .getComponent()
                     .getResolvedLicense(); // force resolved license to ne included since its not the default
-            violation.setAnalysis(getViolationAnalysis(
-                    violation.getComponent(), violation)); // Include the violation analysis by default
         }
+        loadAnalysisComments(result.getList(PolicyViolation.class));
         return result;
     }
 
@@ -322,23 +324,30 @@ final class PolicyQueryManager extends QueryManager {
             violation
                     .getComponent()
                     .getResolvedLicense(); // force resolved license to be included since it's not the default
-            violation.setAnalysis(getViolationAnalysis(
-                    violation.getComponent(), violation)); // Include the violation analysis by default
         }
+        loadAnalysisComments(result.getList(PolicyViolation.class));
         return result;
     }
 
     /**
-     * Returns a ViolationAnalysis for the specified Component and PolicyViolation.
-     * @param component the Component
-     * @param policyViolation the PolicyViolation
-     * @return a ViolationAnalysis object, or null if not found
+     * Loads the comments of all given violations' analyses in bulk, so that detaching the
+     * violations does not issue one query per analysis.
+     * <p>
+     * The query result is discarded on purpose: it resolves to the same instances the violations
+     * already reference, and DataNucleus bulk-fetches their {@code analysisComments}
+     * (default fetch group) along with it. Batched to stay within bind parameter limits.
      */
-    private ViolationAnalysis getViolationAnalysis(Component component, PolicyViolation policyViolation) {
-        final Query<ViolationAnalysis> query =
-                pm.newQuery(ViolationAnalysis.class, "component == :component && policyViolation == :policyViolation");
-        query.setRange(0, 1);
-        return singleResult(query.execute(component, policyViolation));
+    private void loadAnalysisComments(final List<PolicyViolation> violations) {
+        violations.stream()
+                .map(PolicyViolation::getAnalysis)
+                .filter(Objects::nonNull)
+                .map(ViolationAnalysis::getId)
+                .gather(Gatherers.windowFixed(ANALYSIS_COMMENTS_BATCH_SIZE))
+                .forEach(analysisIds -> {
+                    final Query<ViolationAnalysis> query = pm.newQuery(ViolationAnalysis.class, ":ids.contains(id)");
+                    query.setParameters(analysisIds);
+                    executeAndCloseList(query);
+                });
     }
 
     /**
