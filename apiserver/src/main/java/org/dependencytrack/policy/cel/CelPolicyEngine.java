@@ -133,7 +133,6 @@ public final class CelPolicyEngine {
     }
 
     private void evaluate(long projectId) throws InterruptedException {
-
         LOGGER.debug("Fetching applicable policies");
         final List<Policy> applicablePolicies =
                 withJdbiHandle(handle -> new CelPolicyDao(handle).getApplicablePolicies(projectId));

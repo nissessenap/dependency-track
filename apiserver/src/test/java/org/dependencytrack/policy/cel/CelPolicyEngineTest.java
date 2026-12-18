@@ -2087,6 +2087,181 @@ class CelPolicyEngineTest extends PersistenceCapableTest {
         assertThat(qm.getAllPolicyViolations(project)).isEmpty();
     }
 
+    @Test
+    void testEvaluateProjectWithFuncComponentIsDependencyOfDoesNotReuseResultsAcrossEvaluations() throws Exception {
+        final var policy = qm.createPolicy("policy", Policy.Operator.ANY, Policy.ViolationState.FAIL);
+        qm.createPolicyCondition(
+                policy,
+                PolicyCondition.Subject.EXPRESSION,
+                PolicyCondition.Operator.MATCHES,
+                """
+                component.is_dependency_of(v1.Component{name: "a"})
+                """,
+                PolicyViolation.Type.OPERATIONAL);
+
+        final var project = new Project();
+        project.setName("acme-app");
+        qm.persist(project);
+
+        final Component a = createComponent(project, "a");
+        final Component b = createComponent(project, "b");
+        setDirectDependencies(project, a, b);
+        setDirectDependencies(a, b);
+
+        final var policyEngine = new CelPolicyEngine();
+        policyEngine.evaluateProject(project.getUuid());
+        assertThat(qm.getAllPolicyViolations(b)).hasSize(1);
+
+        setDirectDependencies(a);
+        policyEngine.evaluateProject(project.getUuid());
+        assertThat(qm.getAllPolicyViolations(b)).isEmpty();
+    }
+
+    @Test
+    void testEvaluateProjectWithFuncComponentIsDependencyOfLeafComponent() throws Exception {
+        final var policy = qm.createPolicy("policy", Policy.Operator.ANY, Policy.ViolationState.FAIL);
+        qm.createPolicyCondition(
+                policy,
+                PolicyCondition.Subject.EXPRESSION,
+                PolicyCondition.Operator.MATCHES,
+                """
+                component.is_dependency_of(v1.Component{name: "leaf"})
+                """,
+                PolicyViolation.Type.OPERATIONAL);
+        // Only yields violations if is_dependency_of evaluates without error.
+        final var negatedPolicy = qm.createPolicy("negated-policy", Policy.Operator.ANY, Policy.ViolationState.FAIL);
+        qm.createPolicyCondition(
+                negatedPolicy,
+                PolicyCondition.Subject.EXPRESSION,
+                PolicyCondition.Operator.MATCHES,
+                """
+                !component.is_dependency_of(v1.Component{name: "leaf"})
+                """,
+                PolicyViolation.Type.OPERATIONAL);
+
+        final var project = new Project();
+        project.setName("acme-app");
+        qm.persist(project);
+
+        final Component a = createComponent(project, "a");
+        final Component leaf = createComponent(project, "leaf");
+        setDirectDependencies(project, a);
+        setDirectDependencies(a, leaf);
+        setDirectDependencies(leaf);
+
+        new CelPolicyEngine().evaluateProject(project.getUuid());
+
+        assertThat(qm.getAllPolicyViolations(a))
+                .satisfiesExactly(violation -> assertThat(
+                                violation.getPolicyCondition().getPolicy().getName())
+                        .isEqualTo("negated-policy"));
+        assertThat(qm.getAllPolicyViolations(leaf))
+                .satisfiesExactly(violation -> assertThat(
+                                violation.getPolicyCondition().getPolicy().getName())
+                        .isEqualTo("negated-policy"));
+    }
+
+    @Test
+    void testEvaluateProjectWithFuncComponentIsDependencyOfQueryCountIsSharedAcrossPolicies() throws Throwable {
+        for (final String policyName : List.of("policy-1", "policy-2")) {
+            final var policy = qm.createPolicy(policyName, Policy.Operator.ANY, Policy.ViolationState.FAIL);
+            qm.createPolicyCondition(
+                    policy,
+                    PolicyCondition.Subject.EXPRESSION,
+                    PolicyCondition.Operator.MATCHES,
+                    """
+                    component.is_dependency_of(v1.Component{name: "a"})
+                    """,
+                    PolicyViolation.Type.OPERATIONAL);
+        }
+
+        final var project = new Project();
+        project.setName("acme-app");
+        qm.persist(project);
+
+        final Component a = createComponent(project, "a");
+        setDirectDependencies(project, a);
+        Component previous = a;
+        for (int i = 0; i < 10; i++) {
+            final Component next = createComponent(project, "node-" + i);
+            setDirectDependencies(previous, next);
+            previous = next;
+        }
+
+        final long queryCount = countQueries(
+                "CelPolicyFunctions#isDependencyOf", () -> new CelPolicyEngine().evaluateProject(project.getUuid()));
+
+        assertThat(qm.getAllPolicyViolations(project)).hasSize(20);
+        assertThat(queryCount).isLessThanOrEqualTo(2);
+    }
+
+    @Test
+    void testEvaluateProjectWithFuncProjectDependsOnComponentWithVersRangeAndInvalidVersion() throws Exception {
+        final var policy = qm.createPolicy("policy", Policy.Operator.ANY, Policy.ViolationState.FAIL);
+        qm.createPolicyCondition(
+                policy,
+                PolicyCondition.Subject.EXPRESSION,
+                PolicyCondition.Operator.MATCHES,
+                """
+                project.depends_on(v1.Component{name: "a", version: "vers:pypi/>=1"})
+                """,
+                PolicyViolation.Type.OPERATIONAL);
+
+        final var project = new Project();
+        project.setName("acme-app");
+        qm.persist(project);
+
+        final Component invalidA = createComponent(project, "a");
+        invalidA.setVersion("not a version");
+        qm.persist(invalidA);
+        final Component validA = createComponent(project, "a");
+        validA.setVersion("1.5");
+        qm.persist(validA);
+        setDirectDependencies(project, invalidA, validA);
+
+        new CelPolicyEngine().evaluateProject(project.getUuid());
+
+        assertThat(qm.getAllPolicyViolations(invalidA)).hasSize(1);
+        assertThat(qm.getAllPolicyViolations(validA)).hasSize(1);
+    }
+
+    @Test
+    void testEvaluateProjectWithFuncComponentIsExclusiveDependencyOfComponentWithVersRangeAndInvalidVersion()
+            throws Exception {
+        final var policy = qm.createPolicy("policy", Policy.Operator.ANY, Policy.ViolationState.FAIL);
+        qm.createPolicyCondition(
+                policy,
+                PolicyCondition.Subject.EXPRESSION,
+                PolicyCondition.Operator.MATCHES,
+                """
+                component.is_exclusive_dependency_of(v1.Component{name: "a", version: "vers:pypi/>=1"})
+                """,
+                PolicyViolation.Type.OPERATIONAL);
+
+        final var project = new Project();
+        project.setName("acme-app");
+        qm.persist(project);
+
+        // * -> a@"not a version" -> c
+        // * -> a@1.5 -> b
+        final Component invalidA = createComponent(project, "a");
+        invalidA.setVersion("not a version");
+        final Component validA = createComponent(project, "a");
+        validA.setVersion("1.5");
+        final Component b = createComponent(project, "b");
+        final Component c = createComponent(project, "c");
+        setDirectDependencies(project, invalidA, validA);
+        setDirectDependencies(invalidA, c);
+        setDirectDependencies(validA, b);
+
+        new CelPolicyEngine().evaluateProject(project.getUuid());
+
+        assertThat(qm.getAllPolicyViolations(b)).hasSize(1);
+        assertThat(qm.getAllPolicyViolations(c)).isEmpty();
+        assertThat(qm.getAllPolicyViolations(invalidA)).isEmpty();
+        assertThat(qm.getAllPolicyViolations(validA)).isEmpty();
+    }
+
     private Component createComponent(final Project project, final String name) {
         final var component = new Component();
         component.setProject(project);

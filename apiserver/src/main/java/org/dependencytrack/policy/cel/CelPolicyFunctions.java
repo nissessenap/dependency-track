@@ -66,8 +66,7 @@ final class CelPolicyFunctions {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(CelPolicyFunctions.class);
 
-    /// The project being evaluated, and graph lookups whose result depends only on a function's template argument.
-    /// Bound by the policy evaluators for the evaluation of a single project.
+    // Bound per project evaluation by CelPolicyEngine and CelVulnerabilityPolicyEvaluator; keyed by template only.
     static final ScopedValue<EvaluationMemo> EVALUATION_MEMO = ScopedValue.newInstance();
 
     static final class EvaluationMemo {
@@ -81,13 +80,6 @@ final class CelPolicyFunctions {
     }
 
     private CelPolicyFunctions() {}
-
-    private static EvaluationMemo currentMemo() {
-        if (!EVALUATION_MEMO.isBound()) {
-            throw new IllegalStateException("Policy functions must be evaluated within a project evaluation");
-        }
-        return EVALUATION_MEMO.get();
-    }
 
     static boolean dependsOn(final Project project, final Component component) {
         if (project.getUuid().isBlank()) {
@@ -104,7 +96,8 @@ final class CelPolicyFunctions {
             return false;
         }
 
-        return currentMemo()
+        return EVALUATION_MEMO
+                .get()
                 .dependsOnByTemplate
                 .computeIfAbsent(
                         component, _ -> queryDependsOn(UUID.fromString(project.getUuid()), compositeNodeFilter));
@@ -176,14 +169,12 @@ final class CelPolicyFunctions {
             return false;
         }
 
-        final EvaluationMemo memo = currentMemo();
+        final EvaluationMemo memo = EVALUATION_MEMO.get();
         return memo.dependencyUuidsByDependentTemplate
                 .computeIfAbsent(dependentTemplate, _ -> queryDependencyUuids(memo.projectId, compositeNodeFilter))
                 .contains(UUID.fromString(dependencyComponent.getUuid()));
     }
 
-    /// Collects the transitive dependencies of all components matching the filter,
-    /// so that a single graph walk answers the function for every component of the project.
     private static Set<UUID> queryDependencyUuids(long projectId, CompositeDependencyNodeFilter compositeNodeFilter) {
         try (final Handle jdbiHandle = openJdbiHandle()) {
             final List<Long> matchedComponentIds =
@@ -241,7 +232,10 @@ final class CelPolicyFunctions {
             }
 
             final List<Long> matchedComponentIds = queryMatchingComponentIds(
-                    jdbiHandle, currentMemo().projectId, compositeNodeFilter, "isExclusiveDependencyOf_matches");
+                    jdbiHandle,
+                    EVALUATION_MEMO.get().projectId,
+                    compositeNodeFilter,
+                    "isExclusiveDependencyOf_matches");
             if (matchedComponentIds.isEmpty()) {
                 return false;
             }
@@ -654,8 +648,7 @@ final class CelPolicyFunctions {
             return new CompositeDependencyNodeFilter(sqlFilters, sqlFilterParams, sqlSelectColumns, inMemoryFilters);
         }
 
-        /// A version the range's scheme cannot parse is not in the range. Throwing instead would fail
-        /// the condition for every component whose graph lookup includes the offending component.
+        // Not throwing: one unparsable version would otherwise fail the condition for the whole project.
         private static boolean containsVersion(Vers vers, String version) {
             try {
                 return vers.contains(version);
