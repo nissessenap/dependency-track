@@ -18,11 +18,16 @@
  */
 package org.dependencytrack.persistence;
 
+import alpine.persistence.OrderDirection;
+import alpine.persistence.PaginatedResult;
+import alpine.persistence.Pagination;
+import alpine.resources.AlpineRequest;
 import com.github.packageurl.MalformedPackageURLException;
 import com.github.packageurl.PackageURL;
 import org.dependencytrack.PersistenceCapableTest;
 import org.dependencytrack.model.Classifier;
 import org.dependencytrack.model.Component;
+import org.dependencytrack.model.ComponentOccurrence;
 import org.dependencytrack.model.ExternalReference;
 import org.dependencytrack.model.License;
 import org.dependencytrack.model.OrganizationalContact;
@@ -34,14 +39,19 @@ import org.dependencytrack.pkgmetadata.PackageMetadata;
 import org.dependencytrack.pkgmetadata.PackageMetadataDao;
 import org.dependencytrack.util.PurlUtil;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.dependencytrack.persistence.jdbi.JdbiFactory.useJdbiHandle;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
 
 public class ComponentQueryManangerPostgresTest extends PersistenceCapableTest {
 
@@ -90,6 +100,246 @@ public class ComponentQueryManangerPostgresTest extends PersistenceCapableTest {
         final Project project = prepareProjectUngroupedComponents();
         var components = qm.getComponents(project, true, true, true);
         assertThat(components.getTotal()).isEqualTo(4);
+    }
+
+    @Test
+    public void getComponentsShouldOrderByNameThenVersionDescendingThenIdByDefault() {
+        final Project project = prepareSortableProject();
+
+        final PaginatedResult result = getComponents(project, null, null, null, null, false);
+
+        assertThat(componentNames(result))
+                .containsExactly("a@2", "a@1#1", "a@1#2", "a@1#3", "b@3", "b@1", "c@2", "c@1", "d@1");
+        assertThat(result.getTotal()).isEqualTo(9);
+    }
+
+    @Test
+    public void getComponentsShouldOrderByOccurrenceCount() {
+        final Project project = prepareSortableProject();
+
+        final PaginatedResult result = getComponents(
+                project,
+                null,
+                "occurrenceCount",
+                OrderDirection.DESCENDING,
+                new Pagination(Pagination.Strategy.OFFSET, 0, 3),
+                false);
+
+        assertThat(componentNames(result)).containsExactly("c@2", "a@1#2", "b@3");
+        assertThat(result.getTotal()).isEqualTo(9);
+        assertThat(result.getList(Component.class))
+                .extracting(Component::getOccurrenceCount)
+                .containsExactly(3L, 2L, 2L);
+    }
+
+    static Stream<Arguments> orderings() {
+        final var orderBys = new ArrayList<String>();
+        orderBys.add(null);
+        orderBys.addAll(
+                List.of("name", "version", "group", "lastInheritedRiskScore", "occurrenceCount", "unknownField"));
+        return orderBys.stream()
+                .flatMap(orderBy -> Stream.of(
+                        arguments(orderBy, OrderDirection.ASCENDING),
+                        arguments(orderBy, OrderDirection.DESCENDING),
+                        arguments(orderBy, OrderDirection.UNSPECIFIED)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("orderings")
+    public void getComponentsShouldReturnPagesConsistentWithUnpaginatedResult(
+            final String orderBy, final OrderDirection direction) {
+        final Project project = prepareSortableProject();
+
+        final PaginatedResult unpaginated = getComponents(project, null, orderBy, direction, null, false);
+        assertThat(unpaginated.getTotal()).isEqualTo(9);
+
+        final var paged = new ArrayList<String>();
+        for (int offset = 0; offset < 9; offset += 4) {
+            final PaginatedResult page = getComponents(
+                    project, null, orderBy, direction, new Pagination(Pagination.Strategy.OFFSET, offset, 4), false);
+            assertThat(page.getTotal()).isEqualTo(9);
+            paged.addAll(componentNames(page));
+        }
+
+        if (!"unknownField".equals(orderBy)) {
+            assertThat(paged).containsExactlyElementsOf(componentNames(unpaginated));
+        } else {
+            assertThat(paged).containsExactlyInAnyOrderElementsOf(componentNames(unpaginated));
+        }
+    }
+
+    @Test
+    public void getComponentsShouldApplyNameFilterToPageAndTotal() {
+        final Project project = prepareSortableProject();
+
+        final PaginatedResult result = getComponents(
+                project,
+                "A",
+                "version",
+                OrderDirection.DESCENDING,
+                new Pagination(Pagination.Strategy.OFFSET, 1, 2),
+                false);
+
+        assertThat(componentNames(result)).containsExactly("a@1#1", "a@1#2");
+        assertThat(result.getTotal()).isEqualTo(4);
+    }
+
+    @Test
+    public void getComponentsShouldApplyFilterToGroup() {
+        final Project project = prepareSortableProject();
+
+        final PaginatedResult result = getComponents(project, "GX", "name", OrderDirection.ASCENDING, null, false);
+
+        assertThat(componentNames(result)).containsExactly("a@1#1", "c@2");
+        assertThat(result.getTotal()).isEqualTo(2);
+    }
+
+    @Test
+    public void getComponentsShouldApplyOnlyDirectToPageAndTotal() {
+        final Project project = prepareSortableProject();
+
+        final PaginatedResult result = getComponents(
+                project,
+                null,
+                "name",
+                OrderDirection.DESCENDING,
+                new Pagination(Pagination.Strategy.OFFSET, 0, 1),
+                true);
+
+        assertThat(componentNames(result)).containsExactly("d@1");
+        assertThat(result.getTotal()).isEqualTo(2);
+    }
+
+    @Test
+    public void getComponentsShouldReturnLastPartialPage() {
+        final Project project = prepareSortableProject();
+
+        final PaginatedResult result =
+                getComponents(project, null, null, null, new Pagination(Pagination.Strategy.OFFSET, 8, 4), false);
+
+        assertThat(componentNames(result)).containsExactly("d@1");
+        assertThat(result.getTotal()).isEqualTo(9);
+    }
+
+    @Test
+    public void getComponentsShouldReturnEmptyResultWhenOffsetIsBeyondLastPage() {
+        final Project project = prepareSortableProject();
+
+        final PaginatedResult result =
+                getComponents(project, null, null, null, new Pagination(Pagination.Strategy.OFFSET, 9, 4), false);
+
+        assertThat(result.getList(Component.class)).isEmpty();
+        assertThat(result.getTotal()).isZero();
+    }
+
+    @Test
+    public void getComponentsShouldReturnEmptyResultWhenFilterMatchesNothing() {
+        final Project project = prepareSortableProject();
+
+        final PaginatedResult result = getComponents(
+                project, "doesNotExist", null, null, new Pagination(Pagination.Strategy.OFFSET, 0, 4), false);
+
+        assertThat(result.getList(Component.class)).isEmpty();
+        assertThat(result.getTotal()).isZero();
+    }
+
+    @Test
+    public void getComponentsShouldMapAllColumnsOfPagedRows() {
+        final Project project = prepareSortableProject();
+
+        final PaginatedResult result = getComponents(
+                project,
+                null,
+                "lastInheritedRiskScore",
+                OrderDirection.DESCENDING,
+                new Pagination(Pagination.Strategy.OFFSET, 0, 1),
+                false);
+
+        final Component component = result.getList(Component.class).getFirst();
+        assertThat(component.getName()).isEqualTo("b");
+        assertThat(component.getVersion()).isEqualTo("3");
+        assertThat(component.getDescription()).isEqualTo("b@3");
+        assertThat(component.getLastInheritedRiskScore()).isEqualTo(9.0);
+        assertThat(component.getProject().getUuid()).isEqualTo(project.getUuid());
+        assertThat(component.getProject().getName()).isEqualTo("Sortable Application");
+        assertThat(component.getResolvedLicense()).isNotNull();
+        assertThat(component.getResolvedLicense().getLicenseId()).isEqualTo("sortable-license");
+    }
+
+    private PaginatedResult getComponents(
+            final Project project,
+            final String filter,
+            final String orderBy,
+            final OrderDirection orderDirection,
+            final Pagination pagination,
+            final boolean onlyDirect) {
+        final var request = new AlpineRequest(null, pagination, filter, orderBy, orderDirection);
+        return new QueryManager(qm.getPersistenceManager(), request).getComponents(project, false, false, onlyDirect);
+    }
+
+    private static List<String> componentNames(final PaginatedResult result) {
+        return result.getList(Component.class).stream()
+                .map(Component::getDescription)
+                .toList();
+    }
+
+    /**
+     * Components are labelled via their description ({@code name@version}, plus {@code #n} for exact duplicates),
+     * persisted in label order so that IDs ascend in that order.
+     */
+    private Project prepareSortableProject() {
+        final Project project = qm.createProject("Sortable Application", null, null, null, null, null, null, false);
+        final Project otherProject = qm.createProject("Other Application", null, null, null, null, null, null, false);
+
+        final var license = new License();
+        license.setLicenseId("sortable-license");
+        license.setName("Sortable License");
+        qm.persist(license);
+
+        // label, name, version, group, risk score, occurrences
+        final Object[][] rows = {
+            {"a@1#1", "a", "1", "gx", 1.0, 0},
+            {"a@1#2", "a", "1", null, 5.0, 2},
+            {"a@1#3", "a", "1", "g2", 5.0, 0},
+            {"a@2", "a", "2", "g1", 0.0, 1},
+            {"b@1", "b", "1", null, 2.0, 0},
+            {"b@3", "b", "3", "g1", 9.0, 2},
+            {"c@1", "c", "1", "g3", 3.0, 0},
+            {"c@2", "c", "2", "gx", 3.0, 3},
+            {"d@1", "d", "1", "g4", 0.0, 1},
+        };
+        final var directDependencies = new ArrayList<String>();
+        for (final Object[] row : rows) {
+            final var component = new Component();
+            component.setProject(project);
+            component.setDescription((String) row[0]);
+            component.setName((String) row[1]);
+            component.setVersion((String) row[2]);
+            component.setGroup((String) row[3]);
+            component.setLastInheritedRiskScore((Double) row[4]);
+            component.setResolvedLicense(license);
+            qm.persist(component);
+            for (int i = 0; i < (int) row[5]; i++) {
+                final var occurrence = new ComponentOccurrence();
+                occurrence.setComponent(component);
+                occurrence.setLocation("/" + row[0] + "/" + i);
+                qm.persist(occurrence);
+            }
+            if ("a@2".equals(row[0]) || "d@1".equals(row[0])) {
+                directDependencies.add("{\"uuid\":\"" + component.getUuid() + "\"}");
+            }
+        }
+
+        final var otherComponent = new Component();
+        otherComponent.setProject(otherProject);
+        otherComponent.setName("a");
+        otherComponent.setVersion("1");
+        otherComponent.setDescription("other");
+        qm.persist(otherComponent);
+
+        project.setDirectDependencies("[" + String.join(",", directDependencies) + "]");
+        qm.persist(project);
+        return project;
     }
 
     private Project prepareProject() throws Exception {

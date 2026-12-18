@@ -19,7 +19,6 @@
 package org.dependencytrack.persistence;
 
 import alpine.model.IConfigProperty.PropertyType;
-import alpine.persistence.OrderDirection;
 import alpine.persistence.PaginatedResult;
 import alpine.persistence.ScopedCustomization;
 import alpine.resources.AlpineRequest;
@@ -114,7 +113,7 @@ final class ComponentQueryManager extends QueryManager {
     @Override
     public PaginatedResult getComponents(
             final Project project, final boolean includeMetrics, final boolean onlyOutdated, final boolean onlyDirect) {
-        String queryString = """
+        final String selectPageRows = """
                         SELECT "A0"."ID" AS "id",
                         "A0"."NAME" AS "name",
                         "A0"."AUTHORS" AS "authors",
@@ -179,17 +178,38 @@ final class ComponentQueryManager extends QueryManager {
                         "D0"."UUID" AS "licenseUuid",
                         "D0"."NAME" AS "licenseName",
                         (SELECT COUNT(*) FROM "COMPONENT_OCCURRENCE" WHERE "COMPONENT_ID" = "A0"."ID") AS "occurrenceCount",
+                        page."totalCount" AS "totalCount"
+                FROM (WITH "PAGE" AS MATERIALIZED (%s) SELECT * FROM "PAGE") AS page
+                INNER JOIN "COMPONENT" "A0" ON "A0"."ID" = page."id"
+                INNER JOIN "PROJECT" "B0" ON "A0"."PROJECT_ID" = "B0"."ID"
+                LEFT OUTER JOIN "LICENSE" "D0" ON "A0"."LICENSE_ID" = "D0"."ID"
+                """;
+
+        // Sort and paginate narrow rows first, so that wide columns (incl. JSONB) are only read for
+        // the requested page. The outer query repeats the ORDER BY because joins don't preserve order.
+        // The page is MATERIALIZED so it is computed once, even if the planner rescans it in a nested
+        // loop (e.g. when table statistics are missing). A derived table is needed because DataNucleus
+        // only accepts SQL queries starting with SELECT.
+        String pageQuery = """
+                SELECT "A0"."ID" AS "id",
+                        "A0"."NAME" AS "name",
+                        "A0"."VERSION" AS "version",
+                        "A0"."GROUP" AS "group",
+                        "A0"."LAST_RISKSCORE" AS "lastInheritedRiskScore",
+                        %s
                         COUNT(*) OVER() AS "totalCount"
                 FROM "COMPONENT" "A0"
                 INNER JOIN "PROJECT" "B0" ON "A0"."PROJECT_ID" = "B0"."ID"
-                LEFT OUTER JOIN "LICENSE" "D0" ON "A0"."LICENSE_ID" = "D0"."ID"
                 WHERE "A0"."PROJECT_ID" = :projectId
-                """;
+                """.formatted(
+                        "occurrenceCount".equalsIgnoreCase(orderBy)
+                                ? "(SELECT COUNT(*) FROM \"COMPONENT_OCCURRENCE\" WHERE \"COMPONENT_ID\" = \"A0\".\"ID\") AS \"occurrenceCount\","
+                                : "");
 
         final var queryParams = new HashMap<String, Object>();
         queryParams.put("projectId", project.getId());
         if (filter != null) {
-            queryString += """
+            pageQuery += """
                     AND (LOWER("A0"."NAME") LIKE ('%' || LOWER(:nameFilter) || '%')
                     OR LOWER("A0"."GROUP") LIKE ('%' || LOWER(:nameFilter) || '%'))
                     """;
@@ -197,7 +217,7 @@ final class ComponentQueryManager extends QueryManager {
         }
 
         if (onlyOutdated) {
-            queryString += /* language=SQL */ """
+            pageQuery += /* language=SQL */ """
                     AND EXISTS (
                       SELECT 1
                         FROM "PACKAGE_ARTIFACT_METADATA" "PAM"
@@ -209,57 +229,20 @@ final class ComponentQueryManager extends QueryManager {
                     """;
         }
         if (onlyDirect) {
-            queryString += """
+            pageQuery += """
                        AND "B0"."DIRECT_DEPENDENCIES" @> JSONB_BUILD_ARRAY(JSONB_BUILD_OBJECT('uuid', "A0"."UUID"))
                     """;
         }
-        if (orderBy == null) {
-            queryString += """
-                        ORDER BY "name",
-                        "version" DESC
-                    """;
-        } else {
-            if (orderBy.equalsIgnoreCase("version")) {
-                queryString += """
-                            ORDER BY "version"
-                        """;
-            }
-            if (orderBy.equalsIgnoreCase("name")) {
-                queryString += """
-                            ORDER BY "name"
-                        """;
-            }
-            if (orderBy.equalsIgnoreCase("group")) {
-                queryString += """
-                            ORDER BY "group"
-                        """;
-            }
-            if (orderBy.equalsIgnoreCase("lastInheritedRiskScore")) {
-                queryString += """
-                            ORDER BY "lastInheritedRiskScore"
-                        """;
-            }
-            if (orderBy.equalsIgnoreCase("occurrenceCount")) {
-                queryString += "ORDER BY \"occurrenceCount\"";
-            }
-            if (queryString.contains("ORDER BY")) {
-                if (orderDirection == OrderDirection.ASCENDING) {
-                    queryString += " ASC ";
-                } else if (orderDirection == OrderDirection.DESCENDING) {
-                    queryString += " DESC ";
-                }
-                queryString += """
-                        , "id"
-                        """;
-            }
-        }
 
+        final String orderByClause = getComponentsOrderByClause();
+        pageQuery += orderByClause;
         if (pagination != null && pagination.isPaginated()) {
-            queryString += """
+            pageQuery += """
                         OFFSET %d
-                        LIMIT %d;
+                        LIMIT %d
                     """.formatted(pagination.getOffset(), pagination.getLimit());
         }
+        final String queryString = selectPageRows.formatted(pageQuery) + orderByClause;
 
         Query<?> query = pm.newQuery(Query.SQL, queryString);
         query.setNamedParameters(queryParams);
@@ -280,6 +263,37 @@ final class ComponentQueryManager extends QueryManager {
         }
 
         return new PaginatedResult().objects(components).total(totalCount);
+    }
+
+    private String getComponentsOrderByClause() {
+        if (orderBy == null) {
+            return """
+                    ORDER BY "name", "version" DESC, "id"
+                    """;
+        }
+
+        final String column =
+                switch (orderBy.toLowerCase(Locale.ROOT)) {
+                    case "name" -> "\"name\"";
+                    case "version" -> "\"version\"";
+                    case "group" -> "\"group\"";
+                    case "lastinheritedriskscore" -> "\"lastInheritedRiskScore\"";
+                    case "occurrencecount" -> "\"occurrenceCount\"";
+                    default -> null;
+                };
+        if (column == null) {
+            return "";
+        }
+
+        final String direction =
+                switch (orderDirection) {
+                    case ASCENDING -> " ASC";
+                    case DESCENDING -> " DESC";
+                    case null, default -> "";
+                };
+        return """
+                ORDER BY %s%s, "id"
+                """.formatted(column, direction);
     }
 
     /**
