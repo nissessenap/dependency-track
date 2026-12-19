@@ -23,16 +23,22 @@ import org.dependencytrack.api.v2.model.ComponentProject;
 import org.dependencytrack.api.v2.model.DependencyMetrics;
 import org.dependencytrack.api.v2.model.Hashes;
 import org.dependencytrack.api.v2.model.License;
+import org.dependencytrack.api.v2.model.ListProjectPolicyViolationsResponseItem;
 import org.dependencytrack.api.v2.model.ListProjectsResponseItem;
 import org.dependencytrack.api.v2.model.OrganizationalContact;
 import org.dependencytrack.api.v2.model.PackageArtifactMetadata;
 import org.dependencytrack.api.v2.model.PackageMetadata;
+import org.dependencytrack.api.v2.model.PolicyViolationAnalysis;
+import org.dependencytrack.api.v2.model.PolicyViolationComponent;
+import org.dependencytrack.api.v2.model.PolicyViolationCondition;
+import org.dependencytrack.api.v2.model.PolicyViolationPolicy;
 import org.dependencytrack.api.v2.model.ProjectMetrics;
 import org.dependencytrack.api.v2.model.ProjectState;
 import org.dependencytrack.api.v2.model.Scope;
 import org.dependencytrack.api.v2.model.SortDirection;
 import org.dependencytrack.model.Component;
 import org.dependencytrack.model.Project;
+import org.dependencytrack.persistence.jdbi.PolicyViolationDao.ListProjectPolicyViolationsRow;
 import org.dependencytrack.persistence.jdbi.ProjectDao.ListProjectsRowV2;
 import org.jspecify.annotations.Nullable;
 
@@ -184,6 +190,54 @@ public class ModelMapper {
                                 : null)
                 .hasChildren(row.hasChildren())
                 .metrics(includeMetrics ? mapProjectMetrics(row.metrics()) : null)
+                .build();
+    }
+
+    public static ListProjectPolicyViolationsResponseItem mapListProjectPolicyViolationsResponseItem(
+            ListProjectPolicyViolationsRow row) {
+        return ListProjectPolicyViolationsResponseItem.builder()
+                .uuid(row.uuid())
+                .type(ListProjectPolicyViolationsResponseItem.TypeEnum.fromValue(
+                        row.type().name()))
+                .text(row.text())
+                .timestamp(row.timestamp().toEpochMilli())
+                .component(PolicyViolationComponent.builder()
+                        .uuid(row.componentUuid())
+                        .group(row.componentGroup())
+                        .name(row.componentName())
+                        .version(row.componentVersion())
+                        .purl(row.componentPurl())
+                        .cpe(row.componentCpe())
+                        .swidTagId(row.componentSwidTagId())
+                        .resolvedLicense(
+                                row.licenseUuid() != null
+                                        ? License.builder()
+                                                .uuid(row.licenseUuid())
+                                                .licenseId(row.licenseId())
+                                                .name(row.licenseName())
+                                                .osiApproved(row.licenseOsiApproved())
+                                                .fsfLibre(row.licenseFsfLibre())
+                                                .customLicense(row.licenseCustom())
+                                                .build()
+                                        : null)
+                        .build())
+                .policy(PolicyViolationPolicy.builder()
+                        .uuid(row.policyUuid())
+                        .name(row.policyName())
+                        .violationState(PolicyViolationPolicy.ViolationStateEnum.fromValue(
+                                row.policyViolationState().name()))
+                        .build())
+                .condition(PolicyViolationCondition.builder()
+                        .uuid(row.conditionUuid())
+                        .subject(row.conditionSubject())
+                        .operator(row.conditionOperator())
+                        .value(row.conditionValue())
+                        .build())
+                .analysis(PolicyViolationAnalysis.builder()
+                        .state(PolicyViolationAnalysis.StateEnum.fromValue(
+                                row.analysisState().name()))
+                        .suppressed(row.analysisSuppressed())
+                        .build())
                 .build();
     }
 

@@ -265,6 +265,8 @@ paths:
     $ref: "./resources/projects/project-components.yaml"
   /projects/{uuid}/dependency-graph:
     $ref: "./resources/projects/project-dependency-graph.yaml"
+  /projects/{uuid}/policy-violations:
+    $ref: "./resources/projects/project-policy-violations.yaml"
   /secrets:
     $ref: "./resources/secrets/secrets.yaml"
   /secrets/{name}:
