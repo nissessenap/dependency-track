@@ -23,7 +23,7 @@ package org.dependencytrack.common.pagination;
  */
 public final class InvalidPageTokenException extends IllegalArgumentException {
 
-    InvalidPageTokenException(String message) {
+    public InvalidPageTokenException(String message) {
         super(message);
     }
 

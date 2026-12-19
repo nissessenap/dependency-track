@@ -30,6 +30,7 @@ import org.dependencytrack.api.v2.model.GetProjectDependencyGraphResponse;
 import org.dependencytrack.api.v2.model.GetProjectDependencyGraphResponseNode;
 import org.dependencytrack.api.v2.model.ListProjectComponentsResponse;
 import org.dependencytrack.api.v2.model.ListProjectComponentsResponseItem;
+import org.dependencytrack.api.v2.model.ListProjectPolicyViolationsResponse;
 import org.dependencytrack.api.v2.model.ListProjectsResponse;
 import org.dependencytrack.api.v2.model.ProjectState;
 import org.dependencytrack.api.v2.model.SortDirection;
@@ -45,15 +46,19 @@ import org.dependencytrack.persistence.jdbi.BomDao;
 import org.dependencytrack.persistence.jdbi.ComponentDao;
 import org.dependencytrack.persistence.jdbi.DependencyGraphDao;
 import org.dependencytrack.persistence.jdbi.DependencyGraphDao.ProjectGraphNode;
+import org.dependencytrack.persistence.jdbi.PolicyViolationDao;
+import org.dependencytrack.persistence.jdbi.PolicyViolationDao.ListProjectPolicyViolationsRow;
 import org.dependencytrack.persistence.jdbi.ProjectDao;
 import org.dependencytrack.persistence.jdbi.command.CloneProjectCommand;
 import org.dependencytrack.persistence.jdbi.query.ListAllProjectsQuery;
 import org.dependencytrack.persistence.jdbi.query.ListProjectComponentsQuery;
+import org.dependencytrack.persistence.jdbi.query.ListProjectPolicyViolationsQuery;
 import org.dependencytrack.pkgmetadata.PackageArtifactMetadata;
 import org.dependencytrack.pkgmetadata.PackageArtifactMetadataDao;
 import org.dependencytrack.pkgmetadata.PackageMetadata;
 import org.dependencytrack.pkgmetadata.PackageMetadataDao;
 import org.dependencytrack.resources.AbstractApiResource;
+import org.dependencytrack.resources.v2.mapping.ModelMapper;
 import org.dependencytrack.util.PurlUtil;
 import org.owasp.security.logging.SecurityMarkers;
 import org.slf4j.Logger;
@@ -368,6 +373,63 @@ public class ProjectsResource extends AbstractApiResource implements ProjectsApi
                     .build();
             return Response.ok(response).build();
         });
+    }
+
+    @Override
+    @PermissionRequired(Permissions.Constants.VIEW_POLICY_VIOLATION)
+    public Response listProjectPolicyViolations(
+            UUID uuid,
+            Boolean suppressed,
+            String q,
+            Integer limit,
+            String pageToken,
+            SortDirection sortDirection,
+            String sortBy) {
+        final ListProjectPolicyViolationsQuery.SortBy sortByEnum =
+                switch (sortBy) {
+                    case null -> null;
+                    case "timestamp" -> ListProjectPolicyViolationsQuery.SortBy.TIMESTAMP;
+                    case "type" -> ListProjectPolicyViolationsQuery.SortBy.TYPE;
+                    case "policy.name" -> ListProjectPolicyViolationsQuery.SortBy.POLICY_NAME;
+                    case "policy.violation_state" -> ListProjectPolicyViolationsQuery.SortBy.VIOLATION_STATE;
+                    case "component.name" -> ListProjectPolicyViolationsQuery.SortBy.COMPONENT_NAME;
+                    default ->
+                        throw new InvalidSortFieldException(
+                                sortBy,
+                                List.of(
+                                        "timestamp",
+                                        "type",
+                                        "policy.name",
+                                        "policy.violation_state",
+                                        "component.name"));
+                };
+
+        final Page<ListProjectPolicyViolationsRow> violationsPage = withJdbiHandle(getAlpineRequest(), handle -> {
+            requireProjectAccess(handle, uuid);
+            final Long projectId = handle.attach(ProjectDao.class).getProjectId(uuid);
+            if (projectId == null) {
+                throw new NotFoundException();
+            }
+
+            return handle.attach(PolicyViolationDao.class)
+                    .listProjectPolicyViolations(new ListProjectPolicyViolationsQuery(
+                            projectId,
+                            suppressed,
+                            StringUtils.trimToNull(q),
+                            limit,
+                            pageToken,
+                            sortByEnum,
+                            mapSortDirection(sortDirection)));
+        });
+
+        return Response.ok(ListProjectPolicyViolationsResponse.builder()
+                        .items(violationsPage.items().stream()
+                                .map(ModelMapper::mapListProjectPolicyViolationsResponseItem)
+                                .toList())
+                        .nextPageToken(violationsPage.nextPageToken())
+                        .total(convertTotalCount(violationsPage.totalCount()))
+                        .build())
+                .build();
     }
 
     @Override

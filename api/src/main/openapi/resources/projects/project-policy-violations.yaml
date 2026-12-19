@@ -1,0 +1,88 @@
+# This file is part of Dependency-Track.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) OWASP Foundation. All Rights Reserved.
+get:
+  operationId: listProjectPolicyViolations
+  summary: Retrieves a list of all policy violations for a given project.
+  description: |-
+    Requires permission `VIEW_POLICY_VIOLATION`
+
+    ### Sortable fields
+
+    Sorting is supported for the following fields:
+
+    * `timestamp`
+    * `type`
+    * `policy.name`
+    * `policy.violation_state`
+    * `component.name`
+
+    Without `sort_by`, violations are sorted by `timestamp`, newest first.
+    `policy.violation_state` sorts by severity, from `INFO` to `FAIL`.
+  tags:
+    - Projects
+  parameters:
+    - name: uuid
+      in: path
+      description: The UUID of the project to retrieve policy violations for
+      required: true
+      schema:
+        type: string
+        format: uuid
+    - name: suppressed
+      in: query
+      description: >-
+        Optionally filter by suppression state.
+        `true` returns only suppressed violations, `false` only violations that are not suppressed.
+        Both are returned when omitted.
+      schema:
+        type: boolean
+    - name: q
+      in: query
+      description: >-
+        Optional free-text search term.
+        Matches violations whose policy name or component name contains the given value (case-insensitive).
+      schema:
+        type: string
+        maxLength: 255
+    - $ref: "../../shared/parameters/pagination-limit.yaml"
+    - $ref: "../../shared/parameters/page-token.yaml"
+    - $ref: "../../shared/parameters/sort-direction.yaml"
+    - $ref: "../../shared/parameters/sort-by.yaml"
+  responses:
+    "200":
+      description: A list of all policy violations for a given project
+      content:
+        application/json:
+          schema:
+            $ref: "./schemas/list-project-policy-violations-response.yaml"
+    "400":
+      description: Bad Request
+      content:
+        application/problem+json:
+          schema:
+            anyOf:
+              - $ref: "../../shared/schemas/invalid-sort-field-problem-details.yaml"
+              - $ref: "../../shared/schemas/invalid-request-problem-details.yaml"
+              - $ref: "../../shared/schemas/problem-details.yaml"
+    "401":
+      $ref: "../../shared/responses/generic-unauthorized-error.yaml"
+    "403":
+      $ref: "../../shared/responses/generic-forbidden-error.yaml"
+    "404":
+      $ref: "../../shared/responses/generic-not-found-error.yaml"
+    default:
+      $ref: "../../shared/responses/generic-error.yaml"

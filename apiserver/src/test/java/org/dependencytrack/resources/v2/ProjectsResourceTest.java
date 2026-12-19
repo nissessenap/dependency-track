@@ -22,6 +22,9 @@ import com.github.packageurl.PackageURL;
 import org.dependencytrack.JerseyTestExtension;
 import org.dependencytrack.ResourceTest;
 import org.dependencytrack.auth.Permissions;
+import org.dependencytrack.common.pagination.Page.TotalCount;
+import org.dependencytrack.common.pagination.SimplePageTokenEncoder;
+import org.dependencytrack.common.pagination.SortDirection;
 import org.dependencytrack.filestorage.api.FileStorage;
 import org.dependencytrack.filestorage.proto.v1.FileMetadata;
 import org.dependencytrack.metrics.MetricsDao;
@@ -30,18 +33,29 @@ import org.dependencytrack.model.Classifier;
 import org.dependencytrack.model.Component;
 import org.dependencytrack.model.ComponentOccurrence;
 import org.dependencytrack.model.License;
+import org.dependencytrack.model.Policy;
+import org.dependencytrack.model.PolicyCondition;
+import org.dependencytrack.model.PolicyViolation;
 import org.dependencytrack.model.Project;
 import org.dependencytrack.model.ProjectCollectionLogic;
 import org.dependencytrack.model.Scope;
 import org.dependencytrack.model.ServiceComponent;
 import org.dependencytrack.model.Severity;
+import org.dependencytrack.model.ViolationAnalysis;
+import org.dependencytrack.model.ViolationAnalysisState;
 import org.dependencytrack.model.Vulnerability;
+import org.dependencytrack.persistence.jdbi.JdbiFactory;
 import org.dependencytrack.persistence.jdbi.MetricsTestDao;
+import org.dependencytrack.persistence.jdbi.query.ListProjectPolicyViolationsQuery;
 import org.dependencytrack.pkgmetadata.PackageArtifactMetadata;
 import org.dependencytrack.pkgmetadata.PackageArtifactMetadataDao;
 import org.dependencytrack.pkgmetadata.PackageMetadata;
 import org.dependencytrack.pkgmetadata.PackageMetadataDao;
 import org.glassfish.hk2.utilities.binding.AbstractBinder;
+import org.jdbi.v3.core.Jdbi;
+import org.jdbi.v3.core.statement.SqlLogger;
+import org.jdbi.v3.core.statement.SqlStatements;
+import org.jdbi.v3.core.statement.StatementContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -59,9 +73,12 @@ import java.nio.file.NoSuchFileException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static net.javacrumbs.jsonunit.assertj.JsonAssertions.assertThatJson;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -2090,5 +2107,897 @@ public class ProjectsResourceTest extends ResourceTest {
 
     private void persistBomWithoutMetadata(final Project project, final Instant importedAt, final String specVersion) {
         persistBom(project, importedAt, specVersion, null);
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldReturnViolations() {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+
+        final var license = new License();
+        license.setLicenseId("MIT");
+        license.setName("MIT License");
+        qm.persist(license);
+
+        var componentA = new Component();
+        componentA.setProject(project);
+        componentA.setGroup("com.acme");
+        componentA.setName("acme-lib-a");
+        componentA.setVersion("1.0");
+        componentA.setPurl("pkg:maven/com.acme/acme-lib-a@1.0");
+        componentA.setCpe("cpe:2.3:a:acme:acme-lib-a:1.0:*:*:*:*:*:*:*");
+        componentA.setSwidTagId("swid-a");
+        componentA.setResolvedLicense(license);
+        componentA = qm.createComponent(componentA, false);
+
+        final Component componentB = createComponent(project, "acme-lib-b");
+
+        final Policy licensePolicy = qm.createPolicy("License policy", Policy.Operator.ALL, Policy.ViolationState.FAIL);
+        final PolicyCondition licenseCondition = qm.createPolicyCondition(
+                licensePolicy,
+                PolicyCondition.Subject.LICENSE,
+                PolicyCondition.Operator.IS,
+                license.getUuid().toString());
+        final PolicyViolation violationA =
+                createViolation(componentA, licenseCondition, PolicyViolation.Type.LICENSE, Instant.ofEpochMilli(1000));
+        violationA.setText("License is not allowed");
+        qm.persist(violationA);
+
+        final var analysis = new ViolationAnalysis();
+        analysis.setComponent(componentA);
+        analysis.setPolicyViolation(violationA);
+        analysis.setViolationAnalysisState(ViolationAnalysisState.APPROVED);
+        analysis.setSuppressed(true);
+        qm.persist(analysis);
+
+        final Policy versionPolicy = qm.createPolicy("Version policy", Policy.Operator.ALL, Policy.ViolationState.WARN);
+        final PolicyCondition versionCondition = qm.createPolicyCondition(
+                versionPolicy, PolicyCondition.Subject.VERSION, PolicyCondition.Operator.NUMERIC_EQUAL, "1.0");
+        final PolicyViolation violationB = createViolation(
+                componentB, versionCondition, PolicyViolation.Type.OPERATIONAL, Instant.ofEpochMilli(2000));
+
+        final Project otherProject = qm.createProject("other-app", null, "1.0", null, null, null, null, false);
+        createViolation(
+                createComponent(otherProject, "other-lib"),
+                versionCondition,
+                PolicyViolation.Type.OPERATIONAL,
+                Instant.ofEpochMilli(3000));
+
+        final Response response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThatJson(getPlainTextBody(response))
+                .isEqualTo(
+                        /* language=JSON */ """
+                {
+                  "items": [
+                    {
+                      "uuid": "%s",
+                      "type": "OPERATIONAL",
+                      "timestamp": 2000,
+                      "component": {
+                        "uuid": "%s",
+                        "name": "acme-lib-b",
+                        "version": "1.0"
+                      },
+                      "policy": {
+                        "uuid": "%s",
+                        "name": "Version policy",
+                        "violation_state": "WARN"
+                      },
+                      "condition": {
+                        "uuid": "%s",
+                        "subject": "VERSION",
+                        "operator": "NUMERIC_EQUAL",
+                        "value": "1.0"
+                      },
+                      "analysis": {
+                        "state": "NOT_SET",
+                        "suppressed": false
+                      }
+                    },
+                    {
+                      "uuid": "%s",
+                      "type": "LICENSE",
+                      "text": "License is not allowed",
+                      "timestamp": 1000,
+                      "component": {
+                        "uuid": "%s",
+                        "group": "com.acme",
+                        "name": "acme-lib-a",
+                        "version": "1.0",
+                        "purl": "pkg:maven/com.acme/acme-lib-a@1.0",
+                        "cpe": "cpe:2.3:a:acme:acme-lib-a:1.0:*:*:*:*:*:*:*",
+                        "swid_tag_id": "swid-a",
+                        "resolved_license": {
+                          "uuid": "%s",
+                          "license_id": "MIT",
+                          "name": "MIT License",
+                          "osi_approved": false,
+                          "fsf_libre": false,
+                          "custom_license": false
+                        }
+                      },
+                      "policy": {
+                        "uuid": "%s",
+                        "name": "License policy",
+                        "violation_state": "FAIL"
+                      },
+                      "condition": {
+                        "uuid": "%s",
+                        "subject": "LICENSE",
+                        "operator": "IS",
+                        "value": "%s"
+                      },
+                      "analysis": {
+                        "state": "APPROVED",
+                        "suppressed": true
+                      }
+                    }
+                  ],
+                  "total": {
+                    "count": 2,
+                    "type": "EXACT"
+                  }
+                }
+                """.formatted(
+                                        violationB.getUuid(),
+                                        componentB.getUuid(),
+                                        versionPolicy.getUuid(),
+                                        versionCondition.getUuid(),
+                                        violationA.getUuid(),
+                                        componentA.getUuid(),
+                                        license.getUuid(),
+                                        licensePolicy.getUuid(),
+                                        licenseCondition.getUuid(),
+                                        license.getUuid()));
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldPaginateWhenSortValuesAreEqual() {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+        final Policy policy = qm.createPolicy("policy", Policy.Operator.ALL, Policy.ViolationState.FAIL);
+        final PolicyCondition condition = qm.createPolicyCondition(
+                policy, PolicyCondition.Subject.VERSION, PolicyCondition.Operator.NUMERIC_EQUAL, "1.0");
+        final var expectedUuids = new ArrayList<String>();
+        for (int i = 0; i < 3; i++) {
+            final PolicyViolation violation = createViolation(
+                    createComponent(project, "acme-lib-" + i),
+                    condition,
+                    PolicyViolation.Type.OPERATIONAL,
+                    Instant.ofEpochMilli(1000));
+            expectedUuids.add(violation.getUuid().toString());
+        }
+
+        final var actualUuids = new ArrayList<String>();
+        String pageToken = null;
+        for (int page = 0; page < 3; page++) {
+            final Response response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                    .queryParam("limit", 1)
+                    .queryParam("page_token", pageToken)
+                    .queryParam("sort_by", "policy.name")
+                    .request()
+                    .header(X_API_KEY, apiKey)
+                    .get();
+            assertThat(response.getStatus()).isEqualTo(200);
+            final JsonObject responseJson = parseJsonObject(response);
+            assertThat(responseJson.getJsonArray("items")).hasSize(1);
+            assertThat(responseJson.getJsonObject("total").getInt("count")).isEqualTo(3);
+            actualUuids.add(responseJson.getJsonArray("items").getJsonObject(0).getString("uuid"));
+            pageToken = responseJson.getString("next_page_token", null);
+        }
+
+        assertThat(pageToken).isNull();
+        assertThat(actualUuids).containsExactlyInAnyOrderElementsOf(expectedUuids);
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldSortByTimestampNewestFirstByDefault() {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+        final Policy policy = qm.createPolicy("policy", Policy.Operator.ALL, Policy.ViolationState.FAIL);
+        final PolicyCondition condition = qm.createPolicyCondition(
+                policy, PolicyCondition.Subject.VERSION, PolicyCondition.Operator.NUMERIC_EQUAL, "1.0");
+        for (final long timestamp : List.of(1000L, 3000L, 2000L, 2000L)) {
+            createViolation(
+                    createComponent(project, "acme-lib-" + UUID.randomUUID()),
+                    condition,
+                    PolicyViolation.Type.OPERATIONAL,
+                    Instant.ofEpochMilli(timestamp));
+        }
+
+        final var timestamps = new ArrayList<Long>();
+        String pageToken = null;
+        do {
+            final Response response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                    .queryParam("limit", 1)
+                    .queryParam("page_token", pageToken)
+                    .request()
+                    .header(X_API_KEY, apiKey)
+                    .get();
+            assertThat(response.getStatus()).isEqualTo(200);
+            final JsonObject responseJson = parseJsonObject(response);
+            responseJson
+                    .getJsonArray("items")
+                    .getValuesAs(JsonObject.class)
+                    .forEach(item ->
+                            timestamps.add(item.getJsonNumber("timestamp").longValue()));
+            pageToken = responseJson.getString("next_page_token", null);
+        } while (pageToken != null);
+
+        assertThat(timestamps).containsExactly(3000L, 2000L, 2000L, 1000L);
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldSortByViolationStateSeverity() {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+        final Component component = createComponent(project, "acme-lib");
+        for (final Policy.ViolationState state :
+                List.of(Policy.ViolationState.WARN, Policy.ViolationState.FAIL, Policy.ViolationState.INFO)) {
+            final Policy policy = qm.createPolicy("policy-" + state, Policy.Operator.ALL, state);
+            final PolicyCondition condition = qm.createPolicyCondition(
+                    policy, PolicyCondition.Subject.VERSION, PolicyCondition.Operator.NUMERIC_EQUAL, "1.0");
+            createViolation(component, condition, PolicyViolation.Type.OPERATIONAL, Instant.ofEpochMilli(1000));
+        }
+
+        final var states = new ArrayList<String>();
+        String pageToken = null;
+        do {
+            final Response response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                    .queryParam("limit", 2)
+                    .queryParam("page_token", pageToken)
+                    .queryParam("sort_by", "policy.violation_state")
+                    .queryParam("sort_direction", "DESC")
+                    .request()
+                    .header(X_API_KEY, apiKey)
+                    .get();
+            assertThat(response.getStatus()).isEqualTo(200);
+            final JsonObject responseJson = parseJsonObject(response);
+            responseJson
+                    .getJsonArray("items")
+                    .getValuesAs(JsonObject.class)
+                    .forEach(item -> states.add(item.getJsonObject("policy").getString("violation_state")));
+            pageToken = responseJson.getString("next_page_token", null);
+        } while (pageToken != null);
+
+        assertThat(states).containsExactly("FAIL", "WARN", "INFO");
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldSortByComponentNameAndKeepSortAcrossPages() {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+        final Policy policy = qm.createPolicy("policy", Policy.Operator.ALL, Policy.ViolationState.FAIL);
+        final PolicyCondition condition = qm.createPolicyCondition(
+                policy, PolicyCondition.Subject.VERSION, PolicyCondition.Operator.NUMERIC_EQUAL, "1.0");
+        for (final String name : List.of("b-lib", "c-lib", "a-lib")) {
+            createViolation(createComponent(project, name), condition, PolicyViolation.Type.OPERATIONAL, Instant.now());
+        }
+
+        final Response firstResponse = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                .queryParam("limit", 2)
+                .queryParam("sort_by", "component.name")
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(firstResponse.getStatus()).isEqualTo(200);
+        final JsonObject firstPage = parseJsonObject(firstResponse);
+        assertThat(firstPage.getJsonArray("items").getValuesAs(JsonObject.class))
+                .extracting(item -> item.getJsonObject("component").getString("name"))
+                .containsExactly("a-lib", "b-lib");
+
+        // Sorting preferences are bound to the page token.
+        final Response secondResponse = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                .queryParam("limit", 2)
+                .queryParam("page_token", firstPage.getString("next_page_token"))
+                .queryParam("sort_by", "timestamp")
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(secondResponse.getStatus()).isEqualTo(200);
+        final JsonObject secondPage = parseJsonObject(secondResponse);
+        assertThat(secondPage.getJsonArray("items").getValuesAs(JsonObject.class))
+                .extracting(item -> item.getJsonObject("component").getString("name"))
+                .containsExactly("c-lib");
+        assertThat(secondPage.containsKey("next_page_token")).isFalse();
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldFilterBySuppressed() {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+        final Component component = createComponent(project, "acme-lib");
+        final Policy policy = qm.createPolicy("policy", Policy.Operator.ALL, Policy.ViolationState.FAIL);
+        final PolicyCondition conditionA = qm.createPolicyCondition(
+                policy, PolicyCondition.Subject.VERSION, PolicyCondition.Operator.NUMERIC_EQUAL, "1.0");
+        final PolicyCondition conditionB = qm.createPolicyCondition(
+                policy, PolicyCondition.Subject.VERSION, PolicyCondition.Operator.NUMERIC_EQUAL, "2.0");
+        final PolicyCondition conditionC = qm.createPolicyCondition(
+                policy, PolicyCondition.Subject.VERSION, PolicyCondition.Operator.NUMERIC_EQUAL, "3.0");
+
+        final PolicyViolation suppressedViolation =
+                createViolation(component, conditionA, PolicyViolation.Type.OPERATIONAL, Instant.now());
+        final var suppressedAnalysis = new ViolationAnalysis();
+        suppressedAnalysis.setComponent(component);
+        suppressedAnalysis.setPolicyViolation(suppressedViolation);
+        suppressedAnalysis.setViolationAnalysisState(ViolationAnalysisState.APPROVED);
+        suppressedAnalysis.setSuppressed(true);
+        qm.persist(suppressedAnalysis);
+
+        final PolicyViolation unsuppressedViolation =
+                createViolation(component, conditionB, PolicyViolation.Type.OPERATIONAL, Instant.now());
+        final var unsuppressedAnalysis = new ViolationAnalysis();
+        unsuppressedAnalysis.setComponent(component);
+        unsuppressedAnalysis.setPolicyViolation(unsuppressedViolation);
+        unsuppressedAnalysis.setViolationAnalysisState(ViolationAnalysisState.REJECTED);
+        unsuppressedAnalysis.setSuppressed(false);
+        qm.persist(unsuppressedAnalysis);
+
+        final PolicyViolation unanalyzedViolation =
+                createViolation(component, conditionC, PolicyViolation.Type.OPERATIONAL, Instant.now());
+
+        Response response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                .queryParam("suppressed", true)
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(200);
+        JsonObject responseJson = parseJsonObject(response);
+        assertThat(responseJson.getJsonArray("items").getValuesAs(JsonObject.class))
+                .extracting(item -> item.getString("uuid"))
+                .containsExactly(suppressedViolation.getUuid().toString());
+        assertThat(responseJson.getJsonObject("total").getInt("count")).isEqualTo(1);
+
+        response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                .queryParam("suppressed", false)
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(200);
+        responseJson = parseJsonObject(response);
+        assertThat(responseJson.getJsonArray("items").getValuesAs(JsonObject.class))
+                .extracting(item -> item.getString("uuid"))
+                .containsExactlyInAnyOrder(
+                        unsuppressedViolation.getUuid().toString(),
+                        unanalyzedViolation.getUuid().toString());
+        assertThat(responseJson.getJsonObject("total").getInt("count")).isEqualTo(2);
+
+        response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(parseJsonObject(response).getJsonObject("total").getInt("count"))
+                .isEqualTo(3);
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldFilterBySearchText() {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+        final Policy licensePolicy =
+                qm.createPolicy("Bad vendor licenses", Policy.Operator.ALL, Policy.ViolationState.FAIL);
+        final PolicyCondition licenseCondition = qm.createPolicyCondition(
+                licensePolicy, PolicyCondition.Subject.LICENSE_GROUP, PolicyCondition.Operator.IS, "copyleft");
+        final Policy versionPolicy =
+                qm.createPolicy("Outdated_versions", Policy.Operator.ALL, Policy.ViolationState.WARN);
+        final PolicyCondition versionCondition = qm.createPolicyCondition(
+                versionPolicy, PolicyCondition.Subject.VERSION, PolicyCondition.Operator.NUMERIC_LESS_THAN, "2.0");
+
+        final PolicyViolation licenseViolation = createViolation(
+                createComponent(project, "foo-lib"), licenseCondition, PolicyViolation.Type.LICENSE, Instant.now());
+        final PolicyViolation versionViolation = createViolation(
+                createComponent(project, "LIBRARY-bar"),
+                versionCondition,
+                PolicyViolation.Type.OPERATIONAL,
+                Instant.now());
+
+        Response response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                .queryParam("q", "LICENSES")
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(parseJsonObject(response).getJsonArray("items").getValuesAs(JsonObject.class))
+                .extracting(item -> item.getString("uuid"))
+                .containsExactly(licenseViolation.getUuid().toString());
+
+        response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                .queryParam("q", "library")
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(parseJsonObject(response).getJsonArray("items").getValuesAs(JsonObject.class))
+                .extracting(item -> item.getString("uuid"))
+                .containsExactly(versionViolation.getUuid().toString());
+
+        // "_" and "%" must match literally, not act as LIKE wildcards.
+        response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                .queryParam("q", "d_v")
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(parseJsonObject(response).getJsonArray("items").getValuesAs(JsonObject.class))
+                .extracting(item -> item.getString("uuid"))
+                .containsExactly(versionViolation.getUuid().toString());
+
+        response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                .queryParam("q", "%")
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(parseJsonObject(response).getJsonArray("items")).isEmpty();
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldIssueSameNumberOfQueriesRegardlessOfPageSize() {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+        final var license = new License();
+        license.setLicenseId("MIT");
+        license.setName("MIT License");
+        qm.persist(license);
+        for (int i = 0; i < 5; i++) {
+            var component = new Component();
+            component.setProject(project);
+            component.setName("acme-lib-" + i);
+            component.setResolvedLicense(license);
+            component = qm.createComponent(component, false);
+
+            final Policy policy = qm.createPolicy("policy-" + i, Policy.Operator.ALL, Policy.ViolationState.FAIL);
+            final PolicyCondition condition = qm.createPolicyCondition(
+                    policy, PolicyCondition.Subject.VERSION, PolicyCondition.Operator.NUMERIC_EQUAL, "1.0");
+            final PolicyViolation violation =
+                    createViolation(component, condition, PolicyViolation.Type.OPERATIONAL, Instant.now());
+
+            final var analysis = new ViolationAnalysis();
+            analysis.setComponent(component);
+            analysis.setPolicyViolation(violation);
+            analysis.setViolationAnalysisState(ViolationAnalysisState.APPROVED);
+            qm.persist(analysis);
+        }
+
+        final var statementCount = new AtomicInteger();
+        final Jdbi jdbi = JdbiFactory.createJdbi();
+        final SqlLogger originalSqlLogger = jdbi.getConfig(SqlStatements.class).getSqlLogger();
+        jdbi.setSqlLogger(new SqlLogger() {
+            @Override
+            public void logAfterExecution(StatementContext context) {
+                statementCount.incrementAndGet();
+            }
+        });
+        try {
+            Response response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                    .queryParam("limit", 1)
+                    .request()
+                    .header(X_API_KEY, apiKey)
+                    .get();
+            assertThat(response.getStatus()).isEqualTo(200);
+            assertThat(parseJsonObject(response).getJsonArray("items")).hasSize(1);
+            final int statementsForOneRow = statementCount.getAndSet(0);
+            assertThat(statementsForOneRow).isPositive();
+
+            response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                    .queryParam("limit", 5)
+                    .request()
+                    .header(X_API_KEY, apiKey)
+                    .get();
+            assertThat(response.getStatus()).isEqualTo(200);
+            assertThat(parseJsonObject(response).getJsonArray("items")).hasSize(5);
+
+            assertThat(statementCount.get()).isEqualTo(statementsForOneRow);
+        } finally {
+            jdbi.setSqlLogger(originalSqlLogger);
+        }
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldReturnBadRequestWhenSortFieldIsNotSupported() {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+
+        final Response response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                .queryParam("sort_by", "text")
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(400);
+        assertThatJson(getPlainTextBody(response)).isEqualTo(/* language=JSON */ """
+                {
+                  "type": "/problems/invalid-sort-field",
+                  "status": 400,
+                  "title": "Invalid sort field",
+                  "detail": "Sorting by field 'text' is not supported",
+                  "invalid_field": "text",
+                  "supported_fields": [
+                    "timestamp",
+                    "type",
+                    "policy.name",
+                    "policy.violation_state",
+                    "component.name"
+                  ]
+                }
+                """);
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldReturnBadRequestWhenPageTokenIsMalformed() {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+
+        final Response response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                .queryParam("page_token", "not-a-page-token")
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(400);
+        assertThatJson(getPlainTextBody(response)).isEqualTo(/* language=JSON */ """
+                {
+                  "type": "about:blank",
+                  "status": 400,
+                  "title": "Bad Request",
+                  "detail": "The provided page token is invalid."
+                }
+                """);
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldReturnBadRequestWhenPageTokenLacksSortValue() {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+
+        final var pageTokenEncoder = new SimplePageTokenEncoder();
+        final var totalCount = new TotalCount(2, TotalCount.Type.EXACT);
+        final List<ListProjectPolicyViolationsQuery.PageToken> forgedPageTokens = List.of(
+                new ListProjectPolicyViolationsQuery.PageToken(
+                        1,
+                        null,
+                        null,
+                        "abc",
+                        ListProjectPolicyViolationsQuery.SortBy.TIMESTAMP,
+                        SortDirection.DESC,
+                        totalCount),
+                new ListProjectPolicyViolationsQuery.PageToken(
+                        1,
+                        1_000_000L,
+                        null,
+                        null,
+                        ListProjectPolicyViolationsQuery.SortBy.VIOLATION_STATE,
+                        SortDirection.ASC,
+                        totalCount),
+                new ListProjectPolicyViolationsQuery.PageToken(
+                        1,
+                        null,
+                        2,
+                        null,
+                        ListProjectPolicyViolationsQuery.SortBy.COMPONENT_NAME,
+                        SortDirection.ASC,
+                        totalCount),
+                new ListProjectPolicyViolationsQuery.PageToken(1, null, null, "abc", null, null, totalCount));
+
+        for (final ListProjectPolicyViolationsQuery.PageToken forgedPageToken : forgedPageTokens) {
+            final Response response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                    .queryParam("page_token", pageTokenEncoder.encode(forgedPageToken))
+                    .request()
+                    .header(X_API_KEY, apiKey)
+                    .get();
+            assertThat(response.getStatus()).as(forgedPageToken.toString()).isEqualTo(400);
+        }
+
+        // Without sort preferences, a token falls back to the default sort.
+        final Response response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                .queryParam(
+                        "page_token",
+                        pageTokenEncoder.encode(new ListProjectPolicyViolationsQuery.PageToken(
+                                1, 1_000_000L, null, null, null, null, totalCount)))
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(200);
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldPaginateByTimestampAscendingWhenTimestampsAreEqual() {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+        final PolicyCondition condition = qm.createPolicyCondition(
+                qm.createPolicy("policy", Policy.Operator.ALL, Policy.ViolationState.FAIL),
+                PolicyCondition.Subject.VERSION,
+                PolicyCondition.Operator.NUMERIC_EQUAL,
+                "1.0");
+        final var expectedUuids = new ArrayList<String>();
+        for (final long timestamp : List.of(2000L, 1000L, 1000L)) {
+            expectedUuids.add(createViolation(
+                            createComponent(project, "acme-lib-" + UUID.randomUUID()),
+                            condition,
+                            PolicyViolation.Type.OPERATIONAL,
+                            Instant.ofEpochMilli(timestamp))
+                    .getUuid()
+                    .toString());
+        }
+
+        final var actualUuids = new ArrayList<String>();
+        final var timestamps = new ArrayList<Long>();
+        String pageToken = null;
+        do {
+            final Response response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                    .queryParam("limit", 1)
+                    .queryParam("page_token", pageToken)
+                    .queryParam("sort_by", "timestamp")
+                    .queryParam("sort_direction", "ASC")
+                    .request()
+                    .header(X_API_KEY, apiKey)
+                    .get();
+            assertThat(response.getStatus()).isEqualTo(200);
+            final JsonObject responseJson = parseJsonObject(response);
+            for (final JsonObject item : responseJson.getJsonArray("items").getValuesAs(JsonObject.class)) {
+                actualUuids.add(item.getString("uuid"));
+                timestamps.add(item.getJsonNumber("timestamp").longValue());
+            }
+            pageToken = responseJson.getString("next_page_token", null);
+        } while (pageToken != null);
+
+        assertThat(timestamps).containsExactly(1000L, 1000L, 2000L);
+        assertThat(actualUuids).containsExactlyInAnyOrderElementsOf(expectedUuids);
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldPaginateAcrossSubMillisecondTimestamps() {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+        final PolicyCondition condition = qm.createPolicyCondition(
+                qm.createPolicy("policy", Policy.Operator.ALL, Policy.ViolationState.FAIL),
+                PolicyCondition.Subject.VERSION,
+                PolicyCondition.Operator.NUMERIC_EQUAL,
+                "1.0");
+        // The violation with the lower ID is the newer one, so a cursor truncated to
+        // milliseconds would skip the older violation on the second page.
+        final Instant olderTimestamp = Instant.parse("2026-01-01T00:00:00.000100Z");
+        final PolicyViolation newerViolation = createViolation(
+                createComponent(project, "acme-lib-a"), condition, PolicyViolation.Type.OPERATIONAL, Instant.now());
+        final PolicyViolation olderViolation = createViolation(
+                createComponent(project, "acme-lib-b"), condition, PolicyViolation.Type.OPERATIONAL, Instant.now());
+        useJdbiHandle(handle -> {
+            final var update = handle.prepareBatch("""
+                    UPDATE "POLICYVIOLATION" SET "TIMESTAMP" = :timestamp WHERE "ID" = :id
+                    """);
+            update.bind("id", newerViolation.getId())
+                    .bind("timestamp", olderTimestamp.plus(500, ChronoUnit.MICROS))
+                    .add();
+            update.bind("id", olderViolation.getId())
+                    .bind("timestamp", olderTimestamp)
+                    .add();
+            update.execute();
+        });
+
+        final var actualUuids = new ArrayList<String>();
+        String pageToken = null;
+        do {
+            final Response response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                    .queryParam("limit", 1)
+                    .queryParam("page_token", pageToken)
+                    .request()
+                    .header(X_API_KEY, apiKey)
+                    .get();
+            assertThat(response.getStatus()).isEqualTo(200);
+            final JsonObject responseJson = parseJsonObject(response);
+            responseJson
+                    .getJsonArray("items")
+                    .getValuesAs(JsonObject.class)
+                    .forEach(item -> actualUuids.add(item.getString("uuid")));
+            pageToken = responseJson.getString("next_page_token", null);
+        } while (pageToken != null);
+
+        assertThat(actualUuids)
+                .containsExactly(
+                        newerViolation.getUuid().toString(),
+                        olderViolation.getUuid().toString());
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldPaginateWhenFilteringBySuppressed() {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+        final Component component = createComponent(project, "acme-lib");
+        final Policy policy = qm.createPolicy("policy", Policy.Operator.ALL, Policy.ViolationState.FAIL);
+        final var expectedUuids = new ArrayList<String>();
+        for (int i = 0; i < 4; i++) {
+            final PolicyCondition condition = qm.createPolicyCondition(
+                    policy, PolicyCondition.Subject.VERSION, PolicyCondition.Operator.NUMERIC_EQUAL, "1." + i);
+            final PolicyViolation violation =
+                    createViolation(component, condition, PolicyViolation.Type.OPERATIONAL, Instant.ofEpochMilli(1000));
+            if (i % 2 == 0) {
+                final var analysis = new ViolationAnalysis();
+                analysis.setComponent(component);
+                analysis.setPolicyViolation(violation);
+                analysis.setViolationAnalysisState(ViolationAnalysisState.APPROVED);
+                analysis.setSuppressed(true);
+                qm.persist(analysis);
+            } else {
+                expectedUuids.add(violation.getUuid().toString());
+            }
+        }
+
+        final var actualUuids = new ArrayList<String>();
+        String pageToken = null;
+        do {
+            final Response response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                    .queryParam("suppressed", false)
+                    .queryParam("limit", 1)
+                    .queryParam("page_token", pageToken)
+                    .request()
+                    .header(X_API_KEY, apiKey)
+                    .get();
+            assertThat(response.getStatus()).isEqualTo(200);
+            final JsonObject responseJson = parseJsonObject(response);
+            assertThat(responseJson.getJsonObject("total").getInt("count")).isEqualTo(2);
+            responseJson
+                    .getJsonArray("items")
+                    .getValuesAs(JsonObject.class)
+                    .forEach(item -> actualUuids.add(item.getString("uuid")));
+            pageToken = responseJson.getString("next_page_token", null);
+        } while (pageToken != null);
+
+        assertThat(actualUuids).containsExactlyInAnyOrderElementsOf(expectedUuids);
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldReturnEmptyPageWhenProjectHasNoViolations() {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+
+        final Response response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThatJson(getPlainTextBody(response)).isEqualTo(/* language=JSON */ """
+                {
+                  "items": [],
+                  "total": {
+                    "count": 0,
+                    "type": "EXACT"
+                  }
+                }
+                """);
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldReturnNotFoundWhenProjectDoesNotExist() {
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Response response = jersey.target("/projects/%s/policy-violations".formatted(UUID.randomUUID()))
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(404);
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldReturnForbiddenWithoutPermission() {
+        initializeWithPermissions(Permissions.VIEW_PORTFOLIO);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+
+        final Response response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(403);
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldApplyPortfolioAccessControl() {
+        enablePortfolioAccessControl();
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION);
+
+        final Project accessibleProject = qm.createProject("acme-app-a", null, "1.0", null, null, null, null, false);
+        accessibleProject.addAccessTeam(team);
+        final Project inaccessibleProject = qm.createProject("acme-app-b", null, "1.0", null, null, null, null, false);
+
+        final PolicyCondition condition = qm.createPolicyCondition(
+                qm.createPolicy("policy", Policy.Operator.ALL, Policy.ViolationState.FAIL),
+                PolicyCondition.Subject.VERSION,
+                PolicyCondition.Operator.NUMERIC_EQUAL,
+                "1.0");
+        final var expectedUuids = new ArrayList<String>();
+        for (final String name : List.of("acme-lib-a", "acme-lib-b")) {
+            expectedUuids.add(createViolation(
+                            createComponent(accessibleProject, name),
+                            condition,
+                            PolicyViolation.Type.OPERATIONAL,
+                            Instant.now())
+                    .getUuid()
+                    .toString());
+        }
+        createViolation(
+                createComponent(inaccessibleProject, "acme-lib-c"),
+                condition,
+                PolicyViolation.Type.OPERATIONAL,
+                Instant.now());
+
+        Response response = jersey.target("/projects/%s/policy-violations".formatted(accessibleProject.getUuid()))
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(200);
+        final JsonObject responseJson = parseJsonObject(response);
+        assertThat(responseJson.getJsonArray("items").getValuesAs(JsonObject.class))
+                .extracting(item -> item.getString("uuid"))
+                .containsExactlyInAnyOrderElementsOf(expectedUuids);
+        assertThat(responseJson.getJsonObject("total").getInt("count")).isEqualTo(2);
+
+        response = jersey.target("/projects/%s/policy-violations".formatted(inaccessibleProject.getUuid()))
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(403);
+    }
+
+    @Test
+    void listProjectPolicyViolationsShouldBypassPortfolioAccessControlWithBypassPermission() {
+        enablePortfolioAccessControl();
+        initializeWithPermissions(Permissions.VIEW_POLICY_VIOLATION, Permissions.PORTFOLIO_ACCESS_CONTROL_BYPASS);
+
+        final Project project = qm.createProject("acme-app", null, "1.0", null, null, null, null, false);
+        createViolation(
+                createComponent(project, "acme-lib"),
+                qm.createPolicyCondition(
+                        qm.createPolicy("policy", Policy.Operator.ALL, Policy.ViolationState.FAIL),
+                        PolicyCondition.Subject.VERSION,
+                        PolicyCondition.Operator.NUMERIC_EQUAL,
+                        "1.0"),
+                PolicyViolation.Type.OPERATIONAL,
+                Instant.now());
+
+        final Response response = jersey.target("/projects/%s/policy-violations".formatted(project.getUuid()))
+                .request()
+                .header(X_API_KEY, apiKey)
+                .get();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(parseJsonObject(response).getJsonArray("items")).hasSize(1);
+    }
+
+    private Component createComponent(final Project project, final String name) {
+        final var component = new Component();
+        component.setProject(project);
+        component.setName(name);
+        component.setVersion("1.0");
+        return qm.createComponent(component, false);
+    }
+
+    private PolicyViolation createViolation(
+            final Component component,
+            final PolicyCondition condition,
+            final PolicyViolation.Type type,
+            final Instant timestamp) {
+        final var violation = new PolicyViolation();
+        violation.setType(type);
+        violation.setComponent(component);
+        violation.setPolicyCondition(condition);
+        violation.setTimestamp(Date.from(timestamp));
+        return qm.persist(violation);
     }
 }
